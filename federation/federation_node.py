@@ -1027,6 +1027,7 @@ class FederationDaemon:
             ("crypto", fallback_crypto),
             ("route_config", route_config or None),
             ("route_cryptos", route_cryptos or None),
+            ("archive_dir", federation_root() / "archive" / name),
             ("registry", self.lifecycle),
             ("retry_policy", self.retry_policy),
             ("index", self.index),  # T-103: transport mirrors state in the index

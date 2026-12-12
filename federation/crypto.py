@@ -385,19 +385,6 @@ def crypto_for_recipient(local_sk: bytes, recipient: Any) -> Crypto:
     return Crypto(local_sk, pk)
 
 
-def crypto_for_peer(local_sk: bytes, peer: Any) -> Crypto:
-    """Build a :class:`Crypto` from a :class:`federation.config.Peer`.
-
-    RETIRED with the peer model (T-118 — use :func:`crypto_for_recipient`).
-    Kept only for the dual-read window.
-    """
-    pk_b64 = getattr(peer, "peer_public_key", None)
-    if not pk_b64:
-        raise CryptoError(f"peer {getattr(peer, 'id', '?')!r} has no peer_public_key")
-    pk = _decode_key(pk_b64)
-    return Crypto(local_sk, pk)
-
-
 def encode_public_key(pk: bytes) -> str:
     """Encode a 32-byte public key as base64 for storage in node.yaml."""
     return base64.b64encode(pk).decode("ascii")

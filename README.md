@@ -61,27 +61,30 @@ python -m venv .venv && .venv/bin/pip install -e .
 .venv/bin/pip install -e ../iowap-node
 ```
 
-Configure peers in `~/.relay/node.yaml` (or manage them with the CLI):
+Configure recipients in `~/.relay/node.yaml` (or manage them with the CLI):
 
 ```bash
-fed-cli federation peer add fed-b https://fed-b:8791 fed_t_... <peer-pubkey>
-fed-cli federation peer list
+fed-cli federation recipient add fed-b <age-recipient> --route http~https://fed-b:8791 --http-token fed_t_...
+fed-cli federation recipient list
 ```
 
 ```yaml
 # ~/.relay/node.yaml (Fed A) — minimal federation section
 federation:
-  peers:
+  recipients:
     - id: "fed-b"
-      endpoint: "https://fed-b:8791"
-      token: "fed_t_..."          # B's listener token, given to A out-of-band
-      peer_public_key: "..."      # Fed B's X25519 public key (out-of-band)
-      my_public_key: "..."        # Fed A's X25519 public key (shared with B)
+      age_recipient: "..."        # Fed B's X25519 public key (pinned by the handshake, T-113)
+      routes:
+        - "http~https://fed-b:8791"  # <transport>~<recipient>: an http route target is the endpoint
+      http_token: "fed_t_..."     # bearer token A presents on this recipient's http~ routes
   listener_token: "fed_t_..."     # what peers must present to our listener
   offer:                          # capabilities we expose to peers
     - name: image.gen
       claimable: true
 ```
+
+Legacy `peers:` entries keep loading (dual-read) and are migrated into
+recipients with a warning; new configs use `recipients:`.
 
 Run the two processes:
 
@@ -107,8 +110,11 @@ federation/
 ├── ack.py                # SenderAck / ReceiverAck ledgers (T-102)
 ├── index.py              # MetadataIndex (state.db) + archive/prune (T-103)
 ├── fairuse.py            # FairUse: max_parallel / max_daily (T-099)
-├── peers.py              # PeerManager (node.yaml peers section) (T-097)
-├── cli.py                # fed-cli (peer management) (T-097)
+├── recipients.py         # recipients + routes in node.yaml (T-118)
+├── routing.py            # routes: `<transport>~<recipient>` (T-109)
+├── manifest.py           # transport manifest: presence = registered, max_task_bytes (T-109)
+├── registry.py           # transport registry: self-registration + dir tree (T-109)
+├── cli.py                # fed-cli (recipient management) (T-097/T-118)
 └── paths.py              # ~/.relay/federation/<remote>/{inbox,outbox,...} (T-094)
 ```
 
@@ -123,7 +129,7 @@ The full design document lives in **[docs/federation.md](docs/federation.md)**.
 
 | Phase | Scope | Tasks | Status |
 |-------|-------|-------|--------|
-| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, per-message E2EE, sync return, durable correlation done; handshake/recipient model, envelope-layer crypto, namespacing, grants, async leg open |
+| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, per-message E2EE, sync return, durable correlation, recipient address model done; handshake, envelope-layer crypto, namespacing, grants, async leg open |
 | 23 | P2P discovery | T-106 | later |
 | 24 | Channel model / gateway | T-107 | later |
 

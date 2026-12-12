@@ -290,6 +290,14 @@ def test_cli_add_duplicate_route_exits_1(capsys: pytest.CaptureFixture[str], cfg
     assert "error" in capsys.readouterr().err
 
 
+def test_cli_peer_subcommand_is_removed(capsys: pytest.CaptureFixture[str]) -> None:
+    """T-118: the retired ``peer`` subcommands are gone (usage error → 2)."""
+    with pytest.raises(SystemExit) as e:
+        cli_main(["--config", "/nonexistent/x", "federation", "peer", "list"])
+    assert e.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
 def test_cli_help_runs() -> None:
     with pytest.raises(SystemExit) as e:
         cli_main(["--help"])

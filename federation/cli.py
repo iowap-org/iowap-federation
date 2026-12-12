@@ -93,81 +93,6 @@ def _cmd_recipient_list(args: argparse.Namespace, mgr: RecipientManager) -> int:
     return 0
 
 
-# -- transitional peer handlers (T-118 dual-read window) --------------------
-
-
-def _cmd_peer_add(args: argparse.Namespace, mgr: Any) -> int:
-    from federation.peers import PeerExistsError
-
-    pubkey = args.pubkey
-    if pubkey == "-":
-        pubkey = None
-    try:
-        rec = mgr.add(id=args.id, endpoint=args.endpoint, token=args.token, pubkey=pubkey)
-    except (PeerExistsError, ValueError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    print(f"added peer {rec['id']!r} -> {rec['endpoint']}")
-    return 0
-
-
-def _cmd_peer_remove(args: argparse.Namespace, mgr: Any) -> int:
-    from federation.peers import PeerNotFoundError
-
-    try:
-        rec = mgr.remove(args.id)
-    except PeerNotFoundError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    print(f"removed peer {rec['id']!r}")
-    return 0
-
-
-def _cmd_peer_list(args: argparse.Namespace, mgr: Any) -> int:
-    from federation.peers import redact as peer_redact
-
-    peers = mgr.list()
-    if not peers:
-        print("no peers configured")
-        return 0
-    print(f"{len(peers)} peer(s):")
-    for r in peers:
-        rec = peer_redact(r)
-        parts = [f"id={rec.get('id', '?')}", f"endpoint={rec.get('endpoint', '?')}"]
-        if rec.get("peer_public_key"):
-            pk = str(rec["peer_public_key"])
-            parts.append(f"pubkey={pk[:8]}…" if len(pk) > 8 else f"pubkey={pk}")
-        parts.append(f"active={rec.get('active', False)}")
-        print("  " + "  ".join(parts))
-    return 0
-
-
-def _cmd_peer_connect(args: argparse.Namespace, mgr: Any) -> int:
-    from federation.peers import PeerNotFoundError
-
-    try:
-        rec = mgr.connect(args.id)
-    except PeerNotFoundError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    print(f"connected peer {rec['id']!r}")
-    print("  " + f"id={rec['id']} endpoint={rec['endpoint']} active={rec.get('active', False)}")
-    return 0
-
-
-def _cmd_peer_disconnect(args: argparse.Namespace, mgr: Any) -> int:
-    from federation.peers import PeerNotFoundError
-
-    try:
-        rec = mgr.disconnect(args.id)
-    except PeerNotFoundError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    print(f"disconnected peer {rec['id']!r}")
-    print("  " + f"id={rec['id']} endpoint={rec['endpoint']} active={rec.get('active', False)}")
-    return 0
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fed-cli",
@@ -217,36 +142,6 @@ def _build_parser() -> argparse.ArgumentParser:
     rc_ls = recipient_sub.add_parser("list", help="list configured recipients")
     rc_ls.set_defaults(handler=_cmd_recipient_list)
 
-    # -- transitional (T-118 dual-read window): peer management dies with
-    #    the peer model; kept only while pre-migration tests run. ------------
-    peer = fed_sub.add_parser("peer", help="RETIRED: manage federation peers (T-097)")
-    peer_sub = peer.add_subparsers(dest="peer_command", required=True, metavar="<peer-command>")
-
-    p_add = peer_sub.add_parser("add", help="add a peer")
-    p_add.add_argument("id", help="peer id (e.g. fed-b)")
-    p_add.add_argument("endpoint", help="peer listener URL (e.g. https://fed-b:8791)")
-    p_add.add_argument("token", help="bearer token the peer uses to reach us")
-    p_add.add_argument(
-        "pubkey",
-        help="peer's X25519 public key (use '-' to leave unset until E2EE)",
-    )
-    p_add.set_defaults(handler=_cmd_peer_add)
-
-    p_rm = peer_sub.add_parser("remove", help="remove a peer")
-    p_rm.add_argument("id", help="peer id to remove")
-    p_rm.set_defaults(handler=_cmd_peer_remove)
-
-    p_ls = peer_sub.add_parser("list", help="list configured peers (tokens redacted)")
-    p_ls.set_defaults(handler=_cmd_peer_list)
-
-    p_conn = peer_sub.add_parser("connect", help="mark a peer as active")
-    p_conn.add_argument("id", help="peer id to activate")
-    p_conn.set_defaults(handler=_cmd_peer_connect)
-
-    p_disc = peer_sub.add_parser("disconnect", help="mark a peer as inactive")
-    p_disc.add_argument("id", help="peer id to deactivate")
-    p_disc.set_defaults(handler=_cmd_peer_disconnect)
-
     return parser
 
 
@@ -254,18 +149,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Entry point. Returns a process exit code."""
     parser = _build_parser()
     args = parser.parse_args(argv)
-    if args.fed_command == "peer":  # transitional; removed with the peer model
-        from federation.peers import (
-            PeerError,
-            PeerManager,
-        )
-
-        mgr = PeerManager(path=args.config)
-        try:
-            return args.handler(args, mgr)
-        except PeerError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
     mgr = RecipientManager(path=args.config)
     handler = args.handler
     try:

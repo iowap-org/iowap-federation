@@ -80,8 +80,21 @@ class HttpTransport(Transport):
         # Optional injected httpx transport (MockTransport in tests).
         self._mock_transport: httpx.BaseTransport | None = None
         # E2EE (T-101). When set, outbound envelopes are sealed with this
-        # Crypto before POSTing. The daemon wires one per peer.
+        # Crypto before POSTing. Legacy single-instance mode (``connect()``).
         self.crypto: Crypto | None = None
+        # T-118 routed mode. ``route_config`` maps a full route
+        # (``<transport>~<target>``) → ``(target, bearer_token)``; when
+        # wired by the daemon the wrapper works WITHOUT ``connect()`` and
+        # resolves endpoint + token per outbox file from its route.
+        # ``route_cryptos`` maps route → Crypto (the crypto belongs to the
+        # recipient, not the transport).
+        self.route_config: "dict[str, tuple[str, str]] | None" = None
+        self.route_cryptos: "dict[str, Crypto] | None" = None
+        self._routed_clients: "dict[str, httpx.Client]" = {}
+        # Optional explicit archive directory for outbox files after
+        # acceptance (wired by the daemon: ``<root>/archive/<transport>``).
+        # Default (None) keeps the legacy ``outbox_dir.parent / "archive"``.
+        self.archive_dir: "Path | None" = None
         # Lifecycle (T-102). Optional registry + retry policy.
         self.registry: LifecycleRegistry | None = None
         self.retry_policy: RetryPolicy = RetryPolicy()
@@ -141,6 +154,31 @@ class HttpTransport(Transport):
             raise RuntimeError("HttpTransport not connected — call connect() first")
         return self._client
 
+    def _client_for_route(self, route: str) -> httpx.Client | None:
+        """Resolve the client for one outbox file's route (T-118 routed mode).
+
+        Routed mode (``route_config`` wired): the route's entry supplies
+        target + bearer token; the client is built lazily and cached per
+        route. A route without a configured entry → ``None`` (the file stays
+        queued — the operator may add the config later).
+
+        Legacy mode (``connect()`` called): the single client serves every
+        file.
+        """
+        if self.route_config is not None:
+            if route not in self.route_config:
+                return None
+            if route not in self._routed_clients:
+                target, token = self.route_config[route]
+                self._routed_clients[route] = httpx.Client(
+                    base_url=target.rstrip("/"),
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=DEFAULT_TIMEOUT,
+                    transport=self._mock_transport,
+                )
+            return self._routed_clients[route]
+        return self._client
+
     # ------------------------------------------------------------------ #
     # sync_outbox
     # ------------------------------------------------------------------ #
@@ -159,11 +197,15 @@ class HttpTransport(Transport):
         When ``self.crypto`` is set, each plaintext envelope is sealed
         into a ciphertext envelope before POSTing (T-101).
         """
-        client = self._require_client()
+        client = None
+        routed = self.route_config is not None
+        if not routed:
+            client = self._require_client()
         outbox_dir = Path(outbox_dir)
         if not outbox_dir.is_dir():
             return []
-        archive_dir = outbox_dir.parent / "archive"
+        archive_dir = self.archive_dir or (outbox_dir.parent / "archive")
+        archive_dir = Path(archive_dir)
         archive_dir.mkdir(parents=True, exist_ok=True)
         sender_ack = SenderAck(
             outbox_dir=outbox_dir,
@@ -190,19 +232,54 @@ class HttpTransport(Transport):
                 log.warning("outbox file %s has no message_id; skipping", f)
                 continue
 
+            # T-118 routed mode: each file names its route; the endpoint +
+            # bearer token come from that route's per-route config.
+            route = str(payload.get("route") or "")
+            if routed:
+                if not route:
+                    log.warning(
+                        "routed outbox file %s carries no route — leaving queued",
+                        f.name,
+                    )
+                    continue
+                client = self._client_for_route(route)
+                if client is None:
+                    log.warning(
+                        "route %r has no configured endpoint/token — "
+                        "leaving %s queued (the config may appear later)",
+                        route, f.name,
+                    )
+                    continue
+
             # E2EE: seal the plaintext envelope into a ciphertext envelope.
+            # Routed mode seals with the route's recipient crypto (the key
+            # belongs to the recipient, not the transport).
+            file_crypto = (
+                (self.route_cryptos or {}).get(route) or self.crypto
+                if routed
+                else self.crypto
+            )
             wire_payload: Any = payload
-            if self.crypto is not None:
+            if file_crypto is not None:
                 try:
-                    wire_payload = envelope_seal(self.crypto, payload, message_id=message_id)
+                    wire_payload = envelope_seal(file_crypto, payload, message_id=message_id)
                 except Exception as e:  # noqa: BLE001 — crypto must not crash the cycle
                     log.error("encrypt failed for %s: %s", message_id, e)
                     self._record_failure(message_id, "encrypt_failed")
                     continue
 
-            # Send + handle the inline ACK.
+            # Send + handle the inline ACK. Per-file narrowing: legacy mode
+            # resolved the client in _require_client(); routed mode via the
+            # per-route config above. A missing client leaves the file
+            # queued instead of crashing the cycle.
+            send_client: httpx.Client | None = client
+            if send_client is None:
+                log.warning(
+                    "no endpoint for route %r — leaving %s queued", route, f.name
+                )
+                continue
             try:
-                resp = client.post(INBOX_PATH, json=wire_payload)
+                resp = send_client.post(INBOX_PATH, json=wire_payload)
             except httpx.HTTPError as e:
                 log.warning("POST /fed/v1/inbox failed for %s: %s", message_id, e)
                 self._record_failure(message_id, "network_error")
@@ -218,9 +295,9 @@ class HttpTransport(Transport):
                 self._mirror_index_state(message_id, status)
                 if status == ACK_STATUS_ACCEPTED:
                     accepted.append(message_id)
-                    self._post_ack_back(message_id, status)
+                    self._post_ack_back(message_id, status, send_client)
                 elif status == ACK_STATUS_REJECTED:
-                    self._post_ack_back(message_id, status)
+                    self._post_ack_back(message_id, status, send_client)
                 else:
                     # failed / unknown — retry path.
                     self._record_failure(message_id, f"ack={status}")
@@ -236,7 +313,7 @@ class HttpTransport(Transport):
                     outbox_file=f,
                 )
                 self._mirror_index_state(message_id, ACK_STATUS_REJECTED)
-                self._post_ack_back(message_id, ACK_STATUS_REJECTED)
+                self._post_ack_back(message_id, ACK_STATUS_REJECTED, send_client)
             elif resp.status_code == 413:
                 # T-109: the peer rejected the payload as too large. This is
                 # terminal — the same payload cannot succeed on a retry, so
@@ -251,7 +328,7 @@ class HttpTransport(Transport):
                     outbox_file=f,
                 )
                 self._mirror_index_state(message_id, ACK_STATUS_REJECTED)
-                self._post_ack_back(message_id, ACK_STATUS_REJECTED)
+                self._post_ack_back(message_id, ACK_STATUS_REJECTED, send_client)
             else:
                 log.warning(
                     "peer rejected %s: %s %s",
@@ -332,14 +409,18 @@ class HttpTransport(Transport):
             except Exception as exc:  # noqa: BLE001
                 log.debug("index FAILED mirror %s: %s", message_id, exc)
 
-    def _post_ack_back(self, message_id: str, status: str) -> None:
+    def _post_ack_back(
+        self, message_id: str, status: str, client: httpx.Client | None = None
+    ) -> None:
         """POST /fed/v1/ack to the receiver so it can free state.
 
         Best-effort: a failure here is logged but does not raise — the
         sender's outbox file is already archived; the receiver's ledger
-        entry will TTL-prune.
+        entry will TTL-prune. ``client`` defaults to the legacy single
+        session (``connect()`` mode); routed mode passes the per-route
+        client.
         """
-        client = self._client
+        client = client or self._client
         if client is None:
             return
         body = self.sender_ack.build_ack_request(message_id, status) if self.sender_ack else {
@@ -416,6 +497,12 @@ class HttpTransport(Transport):
         if self._client is not None:
             self._client.close()
             self._client = None
+        for rc in self._routed_clients.values():
+            try:
+                rc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._routed_clients.clear()
 
 
 # ---------------------------------------------------------------------- #

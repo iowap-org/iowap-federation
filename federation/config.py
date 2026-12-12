@@ -98,11 +98,6 @@ class NodeConfig:
     # ``federation.peers`` records. Not writable via node.yaml — populated
     # by the loader so migrated old pairings keep working on the listener.
     legacy_peer_tokens: set[str] = field(default_factory=set)
-    # Transitional (T-118 dual-read window): the raw legacy peer records.
-    # Consumers must only read ``recipients``; this field exists so the
-    # listener's Bearer set and the manager's shadow-checks can see the
-    # legacy records until the Peer class is removed.
-    peers: list[Any] = field(default_factory=list)
 
     def recipient(self, recipient_id: str) -> Recipient:
         for r in self.recipients:
@@ -113,10 +108,6 @@ class NodeConfig:
     def accepted_tokens(self) -> set[str]:
         """Tokens this node will accept on its listener (inbound)."""
         tokens = set(self.legacy_peer_tokens)
-        for p in getattr(self, "peers", ()):  # transitional: direct constructions
-            token = getattr(p, "token", None)
-            if token:
-                tokens.add(token)
         if self.listener_token:
             tokens.add(self.listener_token)
         return tokens
@@ -170,7 +161,6 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
 
     # -- legacy dual-read (T-118): peers → recipients, with a warn log ------
     peers_raw = fed_section.get("peers", []) or []
-    peers: list[Any] = []
     legacy_tokens: set[str] = set()
     migrated: list[Recipient] = []
     if peers_raw:
@@ -181,15 +171,6 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
             len(peers_raw),
         )
     for entry in peers_raw:
-        peers.append(
-            _legacy_peer_stored(
-                entry["id"],
-                entry["endpoint"],
-                entry["token"],
-                entry.get("peer_public_key"),
-                entry.get("my_public_key"),
-            )
-        )
         legacy_tokens.add(str(entry.get("token") or ""))
         migrated.append(_legacy_peer_to_recipient(entry, len(migrated)))
 
@@ -225,44 +206,5 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         listener_token=fed_section.get("listener_token"),
         recipients=recipients,
         legacy_peer_tokens=legacy_tokens,
-        peers=peers,
     )
 
-
-def _legacy_peer_stored(
-    peer_id: str, endpoint: str, token: str,
-    peer_public_key: str | None, my_public_key: str | None,
-) -> Any:
-    """Build the transitional legacy peer record (removed with T-118 step 3)."""
-    from federation.config import Peer  # local import: module defined below
-
-    return Peer(
-        id=peer_id, endpoint=endpoint, token=token,
-        peer_public_key=peer_public_key, my_public_key=my_public_key,
-    )
-
-
-@dataclass(frozen=True)
-class Peer:
-    """RETIRED peer model (T-118 dual-read window only).
-
-    Kept solely so pre-migration configs and direct ``NodeConfig(peers=…)``
-    constructions keep loading while the recipient migration lands. The
-    daemon addresses recipients (``federation.recipients``) only.
-    """
-
-    id: str
-    endpoint: str
-    token: str
-    peer_public_key: str | None = None
-    my_public_key: str | None = None
-
-    def __post_init__(self) -> None:
-        if not self.id:
-            raise ValueError("peer id must be non-empty")
-        if not self.endpoint:
-            raise ValueError(f"peer {self.id!r}: endpoint must be non-empty")
-        if not self.token:
-            raise ValueError(f"peer {self.id!r}: token must be non-empty")
-        if self.endpoint.endswith("/"):
-            object.__setattr__(self, "endpoint", self.endpoint.rstrip("/"))

@@ -190,6 +190,25 @@ federation:
     assert cfg.offer == [{"capability": "image.gen"}]
 
 
+def test_peer_model_is_removed():
+    """T-118: the Peer class is fully removed, not deprecated."""
+    import federation.config as cfg_mod
+
+    assert not hasattr(cfg_mod, "Peer")
+    cfg = NodeConfig()
+    assert not hasattr(cfg, "peers")
+    # the recipient model is the sole addressing surface
+    assert cfg.recipients == []
+
+
+def test_dual_read_does_not_need_the_peer_class(caplog):
+    """Mapping legacy peers must not depend on the removed class."""
+    cfg = load_node_config_from_dict(_legacy_peers_raw(peer_public_key="pk-b"))
+    r = cfg.recipient("fed-b")
+    assert r.age_recipient == "pk-b"
+    assert r.http_token == "tok-b"
+
+
 # --------------------------------------------------------------------- #
 # Dual-read (T-118): legacy ``peers:`` configs keep working
 # --------------------------------------------------------------------- #
