@@ -20,8 +20,8 @@
 | Return path — sync (reply envelope in inbox completes the claimed stage) | implemented (T-110) |
 | Return path — async result leg (`GET /fed/v1/results/{id}` polling) | open — endpoint returns 501 (`get_results` in `federation/listener.py`); owned by board row T-249 |
 | End-to-end encryption on the fed channel | implemented per message (`crypto_box`, T-101) |
-| Route addressing (`<transport>~<recipient>`) | implemented (T-109) |
-| Transport self-registration + `max_task_bytes` | implemented (T-109) |
+| Route addressing (`<transport>~<recipient>`) + recipients model | implemented (T-109/T-118; legacy `peers:` dual-read with warning) |
+| Transport self-registration + manifest `max_task_bytes` gate | implemented (T-109; gate before routing, oversize terminal — T-118) |
 | Durable reply correlation (survives restart) | implemented (T-110) |
 | Pairing handshake (hello → dashboard approve → key pinning) | specified 2026-12-12 — hello per transport × partner (cluster id + fingerprint), approve in the relay dashboard; open (T-113) |
 | Capability namespacing | form fixed 2026-12-12 (`federation:<cluster-id>:<capability>`); not implemented (T-117) |
