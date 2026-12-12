@@ -70,6 +70,13 @@ log = logging.getLogger("federation.listener")
 # Header name for the bearer token. Stored as ``str | None``.
 _AUTH = "Authorization"
 
+# F-04 groundwork (kept deliberately small): an authenticated peer can POST
+# an unbounded stream of unique ``message_id``s — every accepted POST writes
+# one file. The daemon drains this directory, but while consumption is slow
+# (or broken) the backlog must not grow until the disk fills. The cap sheds
+# the *oldest* backlog files: a bounded, rotating inbox.
+INBOX_MAX_FILES = 1000
+
 
 def _bearer(authorization: str | None) -> str | None:
     """Extract the token from an ``Authorization: Bearer <tok>`` header."""
@@ -78,6 +85,55 @@ def _bearer(authorization: str | None) -> str | None:
     if not authorization.lower().startswith("bearer "):
         return None
     return authorization.split(" ", 1)[1].strip() or None
+
+
+def _rotate_inbox(inbox_dir: Path, max_files: int) -> int:
+    """Delete the oldest ``*.json`` files in ``inbox_dir`` beyond the cap.
+
+    Part of the F-01 fix (the daemon now drains this directory) — the cap
+    still bounds an under-drained backlog: when the daemon keeps up, files
+    are removed within seconds anyway; when it does not, the oldest files
+    are shed instead of the disk filling. Temp files from
+    :func:`federation.lifecycle.atomic_write_bytes` (``.tmp_*.json``) are
+    left alone — ``glob("*.json")`` skips their leading dot.
+
+    Returns the number of files removed. Never raises: a rotation failure
+    must not fail the accepted POST.
+    """
+    max_files = max(1, int(max_files))
+    try:
+        files = [
+            p
+            for p in inbox_dir.glob("*.json")
+            if p.is_file() and not p.name.startswith(".")
+        ]
+    except OSError as exc:
+        log.warning("inbox rotation: could not list %s: %s", inbox_dir, exc)
+        return 0
+    excess = len(files) - max_files
+    if excess <= 0:
+        return 0
+    ordered: list[tuple[int, str, Path]] = []
+    for p in files:
+        try:
+            key = (p.stat().st_mtime_ns, p.name)
+        except OSError:
+            key = (0, p.name)  # unstatable → oldest-first (delete candidate)
+        ordered.append((key[0], key[1], p))
+    ordered.sort()
+    removed = 0
+    for _mtime, _name, p in ordered[:excess]:
+        try:
+            p.unlink()
+            removed += 1
+        except OSError as exc:
+            log.warning("inbox rotation: could not remove %s: %s", p, exc)
+    if removed:
+        log.warning(
+            "INBOX_ROTATED dir=%s removed=%d over cap=%d",
+            inbox_dir, removed, max_files,
+        )
+    return removed
 
 
 def create_listener_app(
@@ -89,12 +145,20 @@ def create_listener_app(
     replay_guard: ReplayGuard | None = None,
     receiver_ack: ReceiverAck | None = None,
     index: MetadataIndex | None = None,
+    inbox_max_files: int | None = None,
 ) -> FastAPI:
     """Build the FedNode listener FastAPI app.
 
     ``inbox_dir`` overrides the default inbox directory (used by tests with a
     tmp_path). Defaults to ``federation_root() / "_self" / "inbox"`` — the
     "_self" remote is this node's own inbox for incoming federated messages.
+    The daemon's inbox thread drains exactly this directory (F-01),
+    so listener and daemon stay consistent on both entries: the
+    ``create_listener_app`` default and the daemon.
+
+    ``inbox_max_files`` caps the durable inbox backlog (F-04 groundwork):
+    after every accepted write the oldest ``.json`` files beyond the cap are
+    deleted. Defaults to :data:`INBOX_MAX_FILES`.
 
     E2EE (T-101):
     * ``crypto`` — a :class:`federation.crypto.Crypto` for the single
@@ -129,6 +193,9 @@ def create_listener_app(
         "config": config,
         "accepted_tokens": accepted,
         "inbox_dir": inbox_dir,
+        "inbox_max_files": (
+            int(inbox_max_files) if inbox_max_files is not None else INBOX_MAX_FILES
+        ),
         "crypto": crypto,
         "size_guard": guard,
         "replay_guard": replay,
@@ -229,6 +296,9 @@ def create_listener_app(
         dest = Path(state["inbox_dir"]) / f"{message_id}.json"
         payload_bytes = json.dumps(envelope, sort_keys=True).encode("utf-8")
         atomic_write_bytes(dest, payload_bytes)
+        # F-04 groundwork: bound the durable backlog after every accepted
+        # write (the newest file survives; the oldest backlog is shed).
+        _rotate_inbox(Path(state["inbox_dir"]), int(state["inbox_max_files"]))
         # T-103: index the accepted message (receiver side). ``mark_processed``
         # is set here because the inbox write *is* the durable record; the
         # daemon's inbox processor will re-confirm via its own ``mark_processed``.
@@ -325,6 +395,8 @@ def create_listener_app(
 def create_app_from_config_file(path: str | None = None) -> FastAPI:
     """Build the listener app from ``node.yaml`` (daemon entry point)."""
     config = load_node_config(path)
-    # Ensure the default inbox directory exists.
+    # Ensure the default inbox directory exists. The daemon drains this
+    # same directory (``_self`` inbox, F-01) — listener write target and
+    # daemon drain target are the same path.
     inbox, _ = ensure_federation_dirs("_self")
     return create_listener_app(config, inbox_dir=inbox)

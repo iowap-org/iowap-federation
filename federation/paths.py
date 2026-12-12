@@ -9,6 +9,11 @@ Per remote connection (T-103 adds archive/ + state.db + hash partitioning)::
     │   └── <SHA256(message_id)[:2]>/<message_id>.json
     ├── archive/   # terminal-state files (T-102/T-103), flat
     └── state.db   # SQLite metadata index (T-103)
+
+``remote_name="_self"`` is not a remote peer: it is this node's own inbox
+(F-01). The listener writes every HTTP-received ``POST /fed/v1/inbox``
+message to ``federation/_self/inbox/`` and the daemon drains it back
+(exactly this directory — see ``FederationDaemon._process_self_inbox``).
 """
 
 from __future__ import annotations

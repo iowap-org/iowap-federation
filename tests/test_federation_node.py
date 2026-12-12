@@ -205,7 +205,7 @@ def test_claim_and_forward_writes_envelope_to_outbox(
     assert env["_origin"]["stage_id"] == "st-1"
     assert env["_origin"]["task_id"] == "tk-1"
     # correlation recorded + in-flight incremented
-    assert d._forwarded_stages == {"st-1": "tk-1"}
+    assert d._forwarded_stages == {"fed-b": {"st-1": "tk-1"}}
     assert d._in_flight == {"federation": 1}
     assert d.tasks_forwarded == 1
 
@@ -339,7 +339,7 @@ def test_process_inbox_reply_completes_originating_stage(
 ):
     d = make_daemon(fake_client, fed_config, isolated_fs)
     # simulate a prior forward that registered the stage correlation
-    d._forwarded_stages["st-7"] = "task-7"
+    d._forwarded_stages["fed-b"] = {"st-7": "task-7"}
     d._in_flight["federation"] = 1
     env = {
         "message_id": "m-reply-1",
@@ -415,7 +415,7 @@ def test_process_inbox_reply_complete_failure_keeps_correlation(
         raise RuntimeError("relay down")
     fake_client.complete = boom  # type: ignore[method-assign]
     d = make_daemon(fake_client, fed_config, isolated_fs)
-    d._forwarded_stages["st-9"] = "task-9"
+    d._forwarded_stages["fed-b"] = {"st-9": "task-9"}
     d._in_flight["federation"] = 1
     env = {
         "message_id": "m-reply-fail", "type": "result", "direction": "reply",
@@ -425,9 +425,235 @@ def test_process_inbox_reply_complete_failure_keeps_correlation(
     action = d._process_inbox_file(fed_config.peers[0], f)
     assert action == "skipped"
     # correlation restored so a later retry can complete
-    assert d._forwarded_stages == {"st-9": "task-9"}
+    assert d._forwarded_stages == {"fed-b": {"st-9": "task-9"}}
     assert d._in_flight["federation"] == 1
     assert d.stages_completed == 0
+
+
+# --------------------------------------------------------------------- #
+# F-02: peer-scoped reply correlation
+# --------------------------------------------------------------------- #
+
+
+def test_process_inbox_reply_cross_peer_does_not_complete(
+    fake_client, isolated_fs
+):
+    """A reply from peer B must not complete a stage forwarded to peer C.
+
+    F-02: the correlation map is scoped by peer; the reply's scope is the
+    inbox it arrived in. Peer B naming C's stage id must not consume C's
+    correlation (and must not decrement the in-flight counter either).
+    """
+    cfg = NodeConfig(
+        node_name="fed-a",
+        peers=[
+            Peer(id="fed-b", endpoint="https://fed-b:8791", token="tok-b"),
+            Peer(id="fed-c", endpoint="https://fed-c:8791", token="tok-c"),
+        ],
+    )
+    d = make_daemon(fake_client, cfg, isolated_fs)
+    peer_b, peer_c = cfg.peers
+    # A stage was genuinely forwarded to C.
+    d._forwarded_stages["fed-c"] = {"st-42": "task-42"}
+    d._in_flight["federation"] = 1
+    # B replays C's stage id (it saw a forward envelope pass through its
+    # listener) — delivered in B's inbox.
+    forged = {
+        "message_id": "m-forged", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "st-42",
+        "payload": {"out": "injected"},
+    }
+    f = _write_inbox(peer_b.id, isolated_fs, forged)
+    action = d._process_inbox_file(peer_b, f)
+    assert action == "skipped"
+    assert fake_client.complete_calls == []
+    # C's correlation + in-flight slot survive untouched.
+    assert d._forwarded_stages == {"fed-c": {"st-42": "task-42"}}
+    assert d._in_flight["federation"] == 1
+    assert d.stages_completed == 0
+    # The same reply delivered in C's scope DOES complete — the scope is
+    # the difference, not the payload.
+    f2 = _write_inbox(peer_c.id, isolated_fs, {**forged, "message_id": "m-real"})
+    assert d._process_inbox_file(peer_c, f2) == "completed"
+    assert fake_client.complete_calls == [
+        ("task-42", "st-42", {"out": "injected"})
+    ]
+    assert d._forwarded_stages == {}
+    assert d._in_flight["federation"] == 0
+
+
+def test_process_inbox_reply_uncorrelated_keeps_in_flight(
+    fake_client, fed_config, isolated_fs
+):
+    """A reply with no matching correlation must not decrement in_flight."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._in_flight["federation"] = 2
+    env = {
+        "message_id": "m-orphan", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "never-forwarded",
+        "payload": {},
+    }
+    f = _write_inbox("fed-b", isolated_fs, env)
+    assert d._process_inbox_file(fed_config.peers[0], f) == "skipped"
+    assert d._in_flight["federation"] == 2
+    assert fake_client.complete_calls == []
+
+
+def test_pending_replies_counts_across_scopes(fake_client, fed_config, isolated_fs):
+    """The status file's ``pending_replies`` sums over all peer scopes."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._forwarded_stages["fed-b"] = {"st-1": "tk-1", "st-2": "tk-2"}
+    d._forwarded_stages["fed-c"] = {"st-3": "tk-3"}
+    d._write_status()
+    st = json.loads((isolated_fs / "federation_status.json").read_text())
+    assert st["pending_replies"] == 3
+
+
+# --------------------------------------------------------------------- #
+# F-01: the listener's _self inbox is drained by the daemon
+# --------------------------------------------------------------------- #
+
+
+def _write_self_inbox(fs: Path, env: dict[str, Any]) -> Path:
+    """Write a message the way the listener does: flat into _self/inbox."""
+    inbox = fs / "federation" / "_self" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    f = inbox / f"{env['message_id']}.json"
+    f.write_text(json.dumps(env))
+    return f
+
+
+def test_self_inbox_drain_submits_listener_task(fake_client, fed_config, isolated_fs):
+    """A message the listener received via HTTP is drained → submitted."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    env = {
+        "message_id": "m-listener-1",
+        "type": "task",
+        "direction": "forward",
+        "capability": "image.gen",
+        "remote_task_id": "remote-st-9",
+        "payload": {"prompt": "from the listener"},
+        "_origin": {"peer": "fed-b", "stage_id": "s", "task_id": "t"},
+    }
+    f = _write_self_inbox(isolated_fs, env)
+    assert (isolated_fs / "federation" / "_self" / "inbox" / f.name).exists()
+
+    assert d._process_self_inbox() == 1
+
+    assert len(fake_client.submit_calls) == 1
+    cap, payload, name, _prio, owner = fake_client.submit_calls[0]
+    assert cap == "image.gen"
+    assert payload["prompt"] == "from the listener"
+    assert payload["remote_task_id"] == "remote-st-9"
+    assert name.startswith("federated:m-listener-1")
+    assert d.tasks_submitted == 1
+    # consumed like a peer inbox file
+    assert not f.exists()
+
+
+def test_self_inbox_drain_reply_with_origin_completes(fake_client, fed_config, isolated_fs):
+    """A listener-received reply completes the stage forwarded to its sender.
+
+    ``_origin.peer`` is the only sender attribution the listener path has
+    (F-03 keeps token→peer mapping out of scope); the (scope, stage) pair
+    must still exist in the recorded correlation map.
+    """
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._forwarded_stages["fed-b"] = {"st-11": "task-11"}
+    d._in_flight["federation"] = 1
+    reply = {
+        "message_id": "m-listener-reply", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "st-11",
+        "payload": {"image": "data-url"},
+        "_origin": {"peer": "fed-b"},
+    }
+    f = _write_self_inbox(isolated_fs, reply)
+    assert d._process_self_inbox() == 1
+    assert fake_client.complete_calls == [
+        ("task-11", "st-11", {"image": "data-url"})
+    ]
+    assert d._forwarded_stages == {}
+    assert d._in_flight["federation"] == 0
+    assert d.stages_completed == 1
+    assert not f.exists()
+
+
+def test_self_inbox_reply_without_origin_does_not_complete(
+    fake_client, fed_config, isolated_fs
+):
+    """No sender attribution → no correlation consumed (nothing completed)."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._forwarded_stages["fed-b"] = {"st-12": "task-12"}
+    d._in_flight["federation"] = 1
+    reply = {
+        "message_id": "m-no-origin", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "st-12", "payload": {},
+    }
+    f = _write_self_inbox(isolated_fs, reply)
+    assert d._process_self_inbox() == 1
+    assert fake_client.complete_calls == []
+    assert d._forwarded_stages == {"fed-b": {"st-12": "task-12"}}
+    assert d._in_flight["federation"] == 1
+    assert not f.exists()
+
+
+def test_self_inbox_reply_naming_other_peer_does_not_complete(
+    fake_client, fed_config, isolated_fs
+):
+    """A ``_self`` reply naming a peer without a real stage id matches nothing."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._forwarded_stages["fed-b"] = {"st-13": "task-13"}
+    d._in_flight["federation"] = 1
+    forged = {
+        "message_id": "m-spoof-origin", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "st-13",
+        "payload": {"out": "injected"},
+        # claims to come from a peer whose scope holds no such stage
+        "_origin": {"peer": "fed-c"},
+    }
+    f = _write_self_inbox(isolated_fs, forged)
+    assert d._process_self_inbox() == 1
+    assert fake_client.complete_calls == []
+    assert d._forwarded_stages == {"fed-b": {"st-13": "task-13"}}
+    assert d._in_flight["federation"] == 1
+    assert not f.exists()
+
+
+def test_inbox_loop_wires_self_inbox_drain(fake_client, fed_config, isolated_fs):
+    """One inbox-thread cycle drains _self first, then every peer's inbox."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._forwarded_stages["fed-b"] = {"st-21": "task-21"}
+    d._in_flight["federation"] = 1
+    # listener-received forward + a reply delivered into the peer's inbox
+    _write_self_inbox(
+        isolated_fs,
+        {
+            "message_id": "lp-1", "type": "task", "direction": "forward",
+            "capability": "image.gen", "remote_task_id": "r9",
+            "payload": {"x": 1},
+        },
+    )
+    _write_inbox(
+        "fed-b",
+        isolated_fs,
+        {
+            "message_id": "lp-2", "type": "result", "direction": "reply",
+            "capability": "image.gen", "remote_task_id": "st-21",
+            "payload": {"y": 2},
+        },
+    )
+
+    def stop_sleep(seconds: float) -> None:
+        d._stop_event.set()
+
+    # _sleep is the loop's only exit: the first call to it ends after
+    # exactly one full cycle (self drain → peer drains → sleep-stop).
+    d._sleep = stop_sleep  # type: ignore[method-assign]
+    d._inbox_loop()
+    assert len(fake_client.submit_calls) == 1  # forward drained from _self
+    assert len(fake_client.complete_calls) == 1  # reply drained from fed-b
+    inbox = isolated_fs / "federation" / "_self" / "inbox"
+    assert not list(inbox.glob("*.json"))
 
 
 # --------------------------------------------------------------------- #

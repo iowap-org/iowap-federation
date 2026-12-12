@@ -92,11 +92,15 @@ CREATE INDEX IF NOT EXISTS idx_messages_remote_task_id ON messages(remote_task_i
 CREATE INDEX IF NOT EXISTS idx_messages_created_at     ON messages(created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_processed      ON messages(processed);
 CREATE TABLE IF NOT EXISTS correlations (
-    remote_task_id  TEXT PRIMARY KEY,
+    remote          TEXT NOT NULL DEFAULT '',
+    remote_task_id  TEXT,
     message_id      TEXT NOT NULL,
     task_id         TEXT NOT NULL,
     stage_id        TEXT,
-    created_at      TEXT NOT NULL
+    created_at      TEXT NOT NULL,
+    -- F-02: two peers can legitimately hold the same remote_task_id on a
+    -- shared index — the correlation key is (remote, remote_task_id).
+    PRIMARY KEY (remote, remote_task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_correlations_message ON correlations(message_id);
 """
@@ -191,6 +195,23 @@ class MetadataIndex:
         )
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        # F-02 migration: DBs created before the peer-scoped correlations
+        # have no ``remote`` column — add it so the scoped queries below
+        # work on existing state.db files. Legacy rows keep ``remote = ''``
+        # and resolve against any scope (documented migration compromise;
+        # the in-memory daemon map is the strict layer).
+        with self._lock:
+            cols = {
+                r["name"]
+                for r in self._conn.execute(
+                    "PRAGMA table_info(correlations)"
+                ).fetchall()
+            }
+            if "remote" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE correlations "
+                    "ADD COLUMN remote TEXT NOT NULL DEFAULT ''"
+                )
         # PRAGMAs for durability on cheap single-writer workloads.
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -368,20 +389,30 @@ class MetadataIndex:
             ).fetchone()
             return bool(row["processed"]) if row else False
 
-    def get_by_remote_task_id(self, remote_task_id: str) -> dict[str, Any] | None:
+    def get_by_remote_task_id(
+        self, remote_task_id: str, *, remote: str | None = None
+    ) -> dict[str, Any] | None:
         """Find a message by its ``remote_task_id`` (reply correlation).
 
-        Returns the first match (remote_task_id is not unique across remotes
-        in theory, but for a per-remote index it is). ``None`` if not found.
+        F-02: with ``remote``, the row must belong to that peer scope
+        (messages always carry their scope in ``remote``; ``None`` keeps the
+        unscoped first-match behaviour for callers without a peer context).
+        ``None`` if not found.
         """
-        with self._lock:
-            return self._row_to_dict(
-                self._conn.execute(
-                    "SELECT * FROM messages WHERE remote_task_id = ? "
-                    "ORDER BY created_at DESC LIMIT 1",
-                    (remote_task_id,),
-                ).fetchone()
+        if remote:
+            query = (
+                "SELECT * FROM messages WHERE remote_task_id = ? "
+                "AND remote = ? ORDER BY created_at DESC LIMIT 1"
             )
+            params: tuple[str, ...] = (remote_task_id, remote)
+        else:
+            query = (
+                "SELECT * FROM messages WHERE remote_task_id = ? "
+                "ORDER BY created_at DESC LIMIT 1"
+            )
+            params = (remote_task_id,)
+        with self._lock:
+            return self._row_to_dict(self._conn.execute(query, params).fetchone())
 
     # ------------------------------------------------------------------ #
     # forward correlation (T-110)
@@ -394,6 +425,7 @@ class MetadataIndex:
         task_id: str,
         stage_id: str,
         remote_task_id: str | None = None,
+        remote: str | None = None,
     ) -> bool:
         """Record the stage -> task correlation for a forwarded task.
 
@@ -405,37 +437,68 @@ class MetadataIndex:
         ``remote_task_id`` defaults to ``stage_id`` (the common case: the
         forward message's correlation id IS our stage id).
 
+        F-02: ``remote`` is the peer id the task was forwarded to. Replies
+        must resolve against the same scope — without the peer key, a reply
+        from one peer could complete a stage forwarded to a different peer.
+        Legacy rows (``remote = ''``, pre-F-02) resolve for every scope.
+
         Returns ``True`` when the row was written.
         """
         if not message_id:
             raise ValueError("message_id must be non-empty")
         if not task_id:
             raise ValueError("task_id must be non-empty")
+        if not remote:
+            raise ValueError(
+                "remote must be non-empty (the peer the task was forwarded to)"
+            )
         corr_id = remote_task_id or stage_id
         if not corr_id:
             raise ValueError("stage_id (or remote_task_id) must be non-empty")
         with self._lock:
             cur = self._conn.execute(
                 "INSERT OR REPLACE INTO correlations "
-                "(remote_task_id, message_id, task_id, stage_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (corr_id, message_id, task_id, stage_id, _utcnow_iso()),
+                "(remote, remote_task_id, message_id, task_id, stage_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    remote,
+                    corr_id,
+                    message_id,
+                    task_id,
+                    stage_id,
+                    _utcnow_iso(),
+                ),
             )
             return cur.rowcount > 0
 
-    def resolve_correlation(self, remote_task_id: str) -> dict[str, Any] | None:
+    def resolve_correlation(
+        self, remote_task_id: str, *, remote: str | None = None
+    ) -> dict[str, Any] | None:
         """Resolve a ``remote_task_id`` to its task/stage correlation.
 
         Returns ``None`` when the correlation is unknown. This is the durable
         replacement for the in-memory ``_forwarded_stages`` map.
+
+        F-02: ``remote`` scopes the lookup to the peer whose inbox the reply
+        arrived in — a reply from another peer must not resolve a correlation
+        recorded for this scope. Rows with the legacy ``remote = ''`` still
+        resolve for every scope (pre-F-02 migrations). ``remote=None``
+        keeps the legacy (unscoped) behaviour for callers without a known
+        peer context.
         """
         if not remote_task_id:
             return None
+        if remote:
+            query = (
+                "SELECT * FROM correlations WHERE remote_task_id = ? "
+                "AND (remote = ? OR remote = '')"
+            )
+            params: tuple[str, ...] = (remote_task_id, remote)
+        else:
+            query = "SELECT * FROM correlations WHERE remote_task_id = ?"
+            params = (remote_task_id,)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM correlations WHERE remote_task_id = ?",
-                (remote_task_id,),
-            ).fetchone()
+            row = self._conn.execute(query, params).fetchone()
         if row is None:
             return None
         return {
@@ -444,21 +507,32 @@ class MetadataIndex:
             "task_id": row["task_id"],
             "stage_id": row["stage_id"],
             "created_at": row["created_at"],
+            "remote": row["remote"],
         }
 
-    def delete_correlation(self, remote_task_id: str) -> bool:
+    def delete_correlation(
+        self, remote_task_id: str, *, remote: str | None = None
+    ) -> bool:
         """Remove a correlation row (decision D-06 — best-effort cleanup).
 
-        ADDITIVE (T-110): called after the reply's task completes. Returns
-        ``False`` when the correlation is unknown.
+        ADDITIVE (T-110): called after the reply's task completes.
+        F-02: with ``remote``, only the correlation recorded for that
+        peer scope (or a legacy ``remote = ''`` row) is deleted.
+        Returns ``False`` when the correlation is unknown.
         """
         if not remote_task_id:
             return False
-        with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM correlations WHERE remote_task_id = ?",
-                (remote_task_id,),
+        if remote:
+            query = (
+                "DELETE FROM correlations WHERE remote_task_id = ? "
+                "AND (remote = ? OR remote = '')"
             )
+            params: tuple[str, ...] = (remote_task_id, remote)
+        else:
+            query = "DELETE FROM correlations WHERE remote_task_id = ?"
+            params = (remote_task_id,)
+        with self._lock:
+            cur = self._conn.execute(query, params)
             return (cur.rowcount or 0) > 0
 
     # ------------------------------------------------------------------ #

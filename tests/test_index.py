@@ -570,7 +570,9 @@ def test_insert_and_resolve_forward_correlation(idx: MetadataIndex):
         capability="image.gen",
         remote_task_id="stage_01",
     )
-    idx.set_correlation("msg_fwd", task_id="task_42", stage_id="stage_01")
+    idx.set_correlation(
+        "msg_fwd", task_id="task_42", stage_id="stage_01", remote="ronny"
+    )
     resolved = idx.resolve_correlation("stage_01")
     assert resolved is not None
     assert resolved["task_id"] == "task_42"
@@ -586,7 +588,9 @@ def test_correlation_survives_index_reopen(tmp_path):
     db = tmp_path / "state.db"
     with MetadataIndex(db) as ix:
         ix.insert("msg_fwd", state=MessageState.QUEUED, remote_task_id="stage_01")
-        ix.set_correlation("msg_fwd", task_id="task_42", stage_id="stage_01")
+        ix.set_correlation(
+            "msg_fwd", task_id="task_42", stage_id="stage_01", remote="fed-b"
+        )
     # A fresh process reads the same state.db -> the reply can still be routed.
     with MetadataIndex(db) as ix2:
         resolved = ix2.resolve_correlation("stage_01")

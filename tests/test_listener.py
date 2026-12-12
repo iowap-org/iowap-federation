@@ -326,3 +326,61 @@ def test_ack_requires_auth(client):
 # --------------------------------------------------------------------- #
 def test_healthz_no_auth(client):
     assert client.get("/healthz").json() == {"status": "ok"}
+
+
+# --------------------------------------------------------------------- #
+# inbox rotation (F-04 groundwork)
+# --------------------------------------------------------------------- #
+def test_rotate_inbox_sheds_oldest_beyond_cap(tmp_path):
+    from federation.listener import _rotate_inbox
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    names = [f"m-{i}.json" for i in range(5)]
+    for n in names:
+        (inbox / n).write_text('{"message_id": "x"}')
+    assert _rotate_inbox(inbox, 5) == 0  # at cap → nothing removed
+    assert _rotate_inbox(inbox, 2) == 3  # the 3 oldest are shed
+    assert sorted(p.name for p in inbox.glob("*.json")) == ["m-3.json", "m-4.json"]
+
+
+def test_inbox_post_rotates_over_cap(tmp_path):
+    """POST beyond the cap: the freshly accepted message survives."""
+    inbox = tmp_path / "inbox"
+    cfg = NodeConfig(
+        node_name="fed-a",
+        peers=[Peer(id="fed-b", endpoint="https://b", token="fed_t_secret")],
+    )
+    app = create_listener_app(cfg, inbox_dir=inbox, inbox_max_files=2)
+    tc = TestClient(app)
+    for i in range(2):
+        (inbox / f"backlog-{i}.json").write_text('{"message_id": "b"}')
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={
+            "message_id": "m-new", "type": "task", "direction": "forward",
+            "capability": "image.gen", "remote_task_id": "s", "payload": {},
+        },
+        headers=auth_headers(),
+    )
+    assert r.status_code == 202
+    # backlog shed to the cap, newest file kept for the daemon to drain
+    assert sorted(p.name for p in inbox.glob("*.json")) == [
+        "backlog-1.json",
+        "m-new.json",
+    ]
+
+
+def test_rotate_inbox_ignores_atomic_temp_files(tmp_path):
+    from federation.listener import _rotate_inbox
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "m-1.json").write_text("{}")
+    (inbox / "m-2.json").write_text("{}")
+    (inbox / ".tmp_m-1_abc.json").write_text("{}")  # atomic-write temp file
+    _rotate_inbox(inbox, 1)
+    assert sorted(p.name for p in inbox.glob("*.json")) == [
+        ".tmp_m-1_abc.json",
+        "m-2.json",
+    ]

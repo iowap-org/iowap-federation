@@ -41,8 +41,10 @@ progress the message. Replay dedupe uses
 move a sent message to ``PENDING_REMOTE_RESPONSE`` so a worker does not
 block on the remote.
 
-In-memory reply correlation (``_forwarded_stages``) — SQLite persistence
-lands in T-103.
+In-memory reply correlation (``_forwarded_stages``, peer-scoped:
+``peer.id`` → ``remote_task_id`` → ``task_id``); the durable shadow lives
+in the SQLite index (T-103/T-110). A reply may only complete a stage whose
+correlation was recorded under the *same peer scope* (F-02).
 
 Fair-Use enforcement (T-099) is optional: the daemon accepts a
 ``FairUseRegistry``. When the registry is ``enforce=False`` (the default)
@@ -62,6 +64,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -107,6 +110,28 @@ _SHUTDOWN_GRACE = 5.0          # join timeout per thread
 
 # The synthetic capability this FedNode advertises to its local relay.
 FEDERATION_CAP = "federation"
+
+# Not a remote peer: the name of the remote connection the listener writes
+# to. Every HTTP-received ``POST /fed/v1/inbox`` message lands in
+# ``federation/_self/inbox/`` and the inbox thread drains it back (F-01).
+_SELF_REMOTE = "_self"
+
+
+@dataclass(frozen=True)
+class _InboxScope:
+    """Peer-like scope for inbox processing.
+
+    A real :class:`federation.config.Peer` cannot represent the listener's
+    own inbox (``Peer`` validates ``endpoint``/``token`` as non-empty); the
+    inbox processor only needs ``.id`` (crypto lookup + index attribution),
+    so the ``_self`` drain uses this bare-id scope.
+    """
+
+    id: str
+
+
+# The scope for all ``_self`` inbox files (never mutated — safe to share).
+_SELF_SCOPE = _InboxScope(_SELF_REMOTE)
 
 
 def _utcnow() -> datetime:
@@ -288,10 +313,12 @@ class FederationDaemon:
         self._in_flight: dict[str, int] = {}
         self._lock = threading.Lock()
 
-        # Reply correlation: stage_id → task_id (the stage WE claimed and
-        # forwarded; we complete it when the reply arrives). In-memory for
-        # T-096; T-103 moves this to SQLite.
-        self._forwarded_stages: dict[str, str] = {}
+        # Reply correlation, peer-scoped (F-02): ``peer.id`` →
+        # ``remote_task_id`` → ``task_id`` (the stage WE claimed and
+        # forwarded to that peer; we complete it when a reply arrives in
+        # that peer's scope). In-memory cache; the durable shadow lives in
+        # the index correlation table (same scoping).
+        self._forwarded_stages: dict[str, dict[str, str]] = {}
 
         # Connected transports per peer id (lazy-built on first sync cycle).
         self._transports: dict[str, TransportLike] = {}
@@ -331,6 +358,31 @@ class FederationDaemon:
         if len(peers) == 1:
             return peers[0]
         return None
+
+    def _correlation_scope(
+        self, peer: Peer | _InboxScope, envelope: dict[str, Any]
+    ) -> str:
+        """Resolve the peer scope a reply may complete a correlation for.
+
+        Per-peer inbox context (``<peer>/inbox/`` — the poll/transport
+        path): the scope is the peer id taken from the directory.
+
+        Listener messages (``_self`` inbox — ``POST /fed/v1/inbox``): the
+        listener cannot attribute a bearer token to a peer (F-03, out of
+        scope), so the sender is resolved from the envelope's
+        ``_origin.peer`` provenance. A forged ``_origin`` can only complete
+        a stage that was *genuinely forwarded to the named peer* — the
+        (scope, ``remote_task_id``) pair must exist in the recorded
+        correlation map and the ``task_id`` is taken from that map, never
+        from the envelope. Stages forwarded to third peers cannot be
+        completed by a sender merely naming them without their correlation
+        existing (F-02). Residual risk: a listener-authenticated sender
+        naming another peer's id can complete that peer's stages — the same
+        trust level any accepted token already grants at the listener (F-03).
+        """
+        if peer.id == _SELF_REMOTE:
+            return str((envelope.get("_origin") or {}).get("peer") or "")
+        return peer.id
 
     def _build_forward_envelope(self, stage: dict[str, Any], peer: Peer) -> dict[str, Any]:
         """Build a plaintext forward envelope for a claimed stage.
@@ -450,13 +502,16 @@ class FederationDaemon:
                     task_id=task_id,
                     stage_id=stage_id,
                     remote_task_id=str(envelope.get("remote_task_id") or stage_id),
+                    remote=peer_obj.id,
                 )
             except Exception as exc:  # noqa: BLE001 — index must not break the forward
                 log.warning("index set_correlation failed for %s: %s", message_id, exc)
         # Record correlation so the reply can complete our stage.
         if stage_id:
             with self._lock:
-                self._forwarded_stages[stage_id] = task_id
+                self._forwarded_stages.setdefault(peer_obj.id, {})[
+                    stage_id
+                ] = task_id
                 self._in_flight[FEDERATION_CAP] = (
                     self._in_flight.get(FEDERATION_CAP, 0) + 1
                 )
@@ -543,7 +598,9 @@ class FederationDaemon:
             if policy is not None:
                 policy.release()
 
-    def _decrypt_inbox_file(self, peer: Peer, raw: dict[str, Any]) -> dict[str, Any] | None:
+    def _decrypt_inbox_file(
+        self, peer: Peer | _InboxScope, raw: dict[str, Any]
+    ) -> dict[str, Any] | None:
         """Decrypt an inbox file body if it is a ciphertext envelope.
 
         The listener writes plaintext envelopes to disk (after decrypting
@@ -577,7 +634,9 @@ class FederationDaemon:
         emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
         return inner
 
-    def _process_inbox_file(self, peer: Peer, path: Path) -> str | None:
+    def _process_inbox_file(
+        self, peer: Peer | _InboxScope, path: Path
+    ) -> str | None:
         """Process a single inbox file. Returns the action taken or ``None``.
 
         Actions: ``"submitted"`` (forward → local task), ``"completed"``
@@ -587,6 +646,9 @@ class FederationDaemon:
         T-102: replay dedupe uses the TTL-pruned :class:`ReplayGuard`.
         Encrypted inbox files are decrypted via :meth:`_decrypt_inbox_file`
         when a Crypto is configured for the peer.
+
+        ``peer`` may also be the listener's own ``_self`` scope (F-01);
+        reply correlations resolve against :meth:`_correlation_scope`.
         """
         raw = _read_json(path)
         if raw is None:
@@ -616,6 +678,10 @@ class FederationDaemon:
         etype = str(envelope.get("type") or "")
         capability = str(envelope.get("capability") or "")
         payload = envelope.get("payload") or {}
+        # F-02: the peer scope correlations are resolved against. For the
+        # listener's ``_self`` inbox this is the envelope's ``_origin.peer``
+        # provenance (see :meth:`_correlation_scope`).
+        scope = self._correlation_scope(peer, envelope)
 
         # T-103: index the incoming message (receiver side). ``mark_processed``
         # is set after the action succeeds; here we insert the metadata row.
@@ -630,7 +696,7 @@ class FederationDaemon:
                     message_id,
                     state=MessageState.CREATED,
                     type=etype or None,
-                    remote=peer.id,
+                    remote=scope or peer.id,
                     capability=capability or None,
                     remote_task_id=(
                         str(envelope.get("remote_task_id") or "")
@@ -689,41 +755,58 @@ class FederationDaemon:
                 )
                 action = "skipped"
             else:
-                # Resolve the correlation durably (index = source of truth,
-                # RAM = cache). Index lookup FIRST (read-only), then the
-                # RAM pop ALWAYS — it keeps the status file's
+                # F-02: resolve the correlation durably (index = source of
+                # truth, RAM = cache), SCOPED to the reply's peer. Index
+                # lookup FIRST (read-only), then the RAM pop (only when a
+                # scope is known) — keeps the status file's
                 # ``pending_replies`` counter accurate (decision D-07).
+                # Without a scope the pop is skipped entirely: a reply whose
+                # sender cannot be attributed must not consume any recorded
+                # correlation.
                 task_id = ""
-                if self.index is not None:
-                    try:
-                        corr = self.index.resolve_correlation(remote_task_id)
-                        if corr is not None:
-                            task_id = str(corr.get("task_id") or "")
-                    except Exception as exc:  # noqa: BLE001 — index failure must not drop the reply path
-                        log.warning(
-                            "index resolve_correlation failed for %s: %s",
-                            remote_task_id, exc,
-                        )
-                with self._lock:
-                    ram_task_id = self._forwarded_stages.pop(remote_task_id, "")
-                    if not task_id:
-                        task_id = ram_task_id
-                    cur = self._in_flight.get(FEDERATION_CAP, 0)
-                    if cur > 0:
-                        self._in_flight[FEDERATION_CAP] = cur - 1
+                if scope:
+                    if self.index is not None:
+                        try:
+                            corr = self.index.resolve_correlation(
+                                remote_task_id, remote=scope
+                            )
+                            if corr is not None:
+                                task_id = str(corr.get("task_id") or "")
+                        except Exception as exc:  # noqa: BLE001 — index failure must not drop the reply path
+                            log.warning(
+                                "index resolve_correlation failed for %s: %s",
+                                remote_task_id, exc,
+                            )
+                    with self._lock:
+                        scope_map = self._forwarded_stages.get(scope)
+                        if scope_map is not None:
+                            ram_task_id = scope_map.pop(remote_task_id, "")
+                            if not scope_map:
+                                del self._forwarded_stages[scope]
+                            if not task_id:
+                                task_id = ram_task_id
                 if not task_id:
                     log.warning(
-                        "reply message_id=%s remote_task_id=%s not in correlation map",
-                        message_id, remote_task_id,
+                        "reply message_id=%s remote_task_id=%s scope=%s "
+                        "not in correlation map",
+                        message_id, remote_task_id, scope or "-",
                     )
                     action = "skipped"
                 else:
+                    # In-flight bookkeeping only for a real correlation: a
+                    # reply that resolves nothing has consumed no stage
+                    # (F-02 — the counter must not decrement blind).
+                    with self._lock:
+                        cur = self._in_flight.get(FEDERATION_CAP, 0)
+                        if cur > 0:
+                            self._in_flight[FEDERATION_CAP] = cur - 1
                     try:
                         self.client.complete(task_id, remote_task_id, dict(payload))
                         self.stages_completed += 1
                         log.info(
-                            "MESSAGE_COMPLETED message_id=%s stage=%s task=%s",
-                            message_id, remote_task_id, task_id,
+                            "MESSAGE_COMPLETED message_id=%s stage=%s task=%s "
+                            "scope=%s",
+                            message_id, remote_task_id, task_id, scope,
                         )
                         # T-102: advance the forward message's lifecycle
                         # to COMPLETED (the reply correlates via
@@ -746,10 +829,12 @@ class FederationDaemon:
                         if self.index is not None:
                             try:
                                 self.index.delete_correlation(
-                                    remote_task_id
+                                    remote_task_id, remote=scope
                                 )  # D-06 — best-effort cleanup
                                 self.index.mark_processed(message_id)
-                                fwd_row = self.index.get_by_remote_task_id(remote_task_id)
+                                fwd_row = self.index.get_by_remote_task_id(
+                                    remote_task_id, remote=scope
+                                )
                                 if fwd_row is not None:
                                     self.index.update_state(
                                         fwd_row["message_id"], MessageState.COMPLETED
@@ -759,7 +844,9 @@ class FederationDaemon:
                     except Exception as exc:  # noqa: BLE001
                         # Put it back so a later retry can complete.
                         with self._lock:
-                            self._forwarded_stages[remote_task_id] = task_id
+                            self._forwarded_stages.setdefault(
+                                scope, {}
+                            )[remote_task_id] = task_id
                             self._in_flight[FEDERATION_CAP] = (
                                 self._in_flight.get(FEDERATION_CAP, 0) + 1
                             )
@@ -799,6 +886,32 @@ class FederationDaemon:
                 continue
             self._process_inbox_file(peer, f)
             count += 1
+        return count
+
+    def _process_self_inbox(self) -> int:
+        """Drain the listener's own inbox (F-01): ``federation/_self/inbox``.
+
+        The listener writes every validated ``POST /fed/v1/inbox`` body to
+        ``_self/inbox`` — outside every per-peer remote dir. Without this
+        drain the messages are dead-lettered on disk (review 2026-12-12
+        F-01). Processing semantics match the per-peer drain (replay guard,
+        decrypt-if-ciphertext, index insert, unlink after processing); the
+        reply correlation scope is resolved per message from the envelope's
+        ``_origin.peer`` provenance (:meth:`_correlation_scope`). Runs the
+        same archive/prune sweep as a peer sync (``_archive_terminal``).
+        """
+        inbox, _ = ensure_federation_dirs(_SELF_REMOTE)
+        count = 0
+        for f in sorted(inbox.rglob("*.json")):
+            if not f.is_file() or f.name.startswith("."):
+                continue
+            self._process_inbox_file(_SELF_SCOPE, f)
+            count += 1
+        if self.index is not None:
+            try:
+                self._archive_terminal(_SELF_SCOPE)
+            except Exception as exc:  # noqa: BLE001 — a sweep must not kill the drain
+                log.warning("self-inbox archive sweep failed: %s", exc)
         return count
 
     def _get_transport(self, peer: Peer) -> TransportLike | None:
@@ -888,7 +1001,7 @@ class FederationDaemon:
             self._archive_terminal(peer)
         return {"sent": list(sent), "received": list(received)}
 
-    def _archive_terminal(self, peer: Peer) -> int:
+    def _archive_terminal(self, peer: Peer | _InboxScope) -> int:
         """Archive payload files for terminal-state messages + prune TTL.
 
         For each terminal-state row in the index for this peer: move the
@@ -951,7 +1064,9 @@ class FederationDaemon:
             "tasks_forwarded": self.tasks_forwarded,
             "tasks_submitted": self.tasks_submitted,
             "stages_completed": self.stages_completed,
-            "pending_replies": len(self._forwarded_stages),
+            "pending_replies": sum(
+                len(v) for v in self._forwarded_stages.values()
+            ),
             "lifecycle": {
                 "tracked": len(self.lifecycle),
                 "queued": self.lifecycle.count_in_state(MessageState.QUEUED),
@@ -1083,8 +1198,16 @@ class FederationDaemon:
             self._sleep(self.sync_interval)
 
     def _inbox_loop(self) -> None:
-        """Thread 4: drain each peer's inbox (forward→submit, reply→complete)."""
+        """Thread 4: drain each peer's inbox (forward→submit, reply→complete).
+
+        F-01: the listener's ``_self`` inbox (HTTP-received messages) is
+        drained first, every cycle — it is not part of any peer's dirs.
+        """
         while not self._stop_event.is_set():
+            try:
+                self._process_self_inbox()
+            except Exception as exc:  # noqa: BLE001 — a bad message must not kill the drain
+                log.error("inbox processing for %s failed: %s", _SELF_REMOTE, exc)
             for peer in self.fed_config.peers:
                 if self._stop_event.is_set():
                     break
