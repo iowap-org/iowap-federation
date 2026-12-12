@@ -23,7 +23,8 @@
 | Route addressing (`<transport>~<recipient>`) + recipients model | implemented (T-109/T-118; legacy `peers:` dual-read with warning) |
 | Transport self-registration + manifest `max_task_bytes` gate | implemented (T-109; gate before routing, oversize terminal — T-118) |
 | Durable reply correlation (survives restart) | implemented (T-110) |
-| Pairing handshake (hello → dashboard approve → key pinning) | **implemented (T-113)** — hello per transport × partner (cluster id + fingerprint), approve in the relay dashboard via the heartbeat (`pairings` request field → `pairing_decisions` response field), keys pinned fingerprint-checked **only after approval**; second channel with the same fingerprint = attach (same identity, no second budget), foreign fingerprint = spoof alarm (reject + log, no pin). Store: `pairings` table in the node-level `~/.relay/federation/state.db`. The **encrypted capability-exchange heartbeat** on top of a completed pairing is still open (T-114) |
+| Pairing handshake (hello → dashboard approve → key pinning) | **implemented (T-113)** — hello per transport × partner (cluster id + fingerprint), approve in the relay dashboard via the heartbeat (`pairings` request field → `pairing_decisions` response field), keys pinned fingerprint-checked **only after approval**; second channel with the same fingerprint = attach (same identity, no second budget), foreign fingerprint = spoof alarm (reject + log, no pin). Store: `pairings` table in the node-level `~/.relay/federation/state.db`. |
+| Capability-exchange heartbeat (fed channel, encrypted, per interval) | **implemented (T-114)** — envelope type `exchange` on the same outbox/listener/inbox pipeline as the tasks, sealed by the route's recipient crypto (no crypto → the send is skipped, there is no plaintext exchange leg); sender: one exchange per recipient per interval (per-recipient `exchange_interval` override, default 60 s) carrying `payload.cluster_id` / `payload.offers` (the `federation.offer` entries with `fed: true`, verbatim) / `payload.subscriptions` (open subscription requests) / `payload.routes` (every route toward the receiver); a multi-transport recipient is ONE exchange with all its routes. Receiver: content-hash dedupe in the node-level `state.db` (`exchanges` table) + per-(cluster, capability) `remote_offers` / `remote_subscriptions` replace-mode rows — identical content is applied exactly once, whichever transport or replay delivers it |
 | Capability namespacing | form fixed 2026-12-12 (`federation:<cluster-id>:<capability>`); not implemented (T-117) |
 | Enforcement of E2EE across all peers | open — a listener without crypto config still accepts plaintext envelopes (both modes coexist, see `federation/listener.py`) |
 
@@ -72,7 +73,10 @@ builder does not send them:
 | `config` | arbitrary worker-part configuration; may contain local paths and secrets |
 
 **What a federation node adds on top** (T-113 shipped the pairing side,
-2026-12-13; the grant rows stay planned — T-114/T-116/T-240):
+2026-12-13; T-114 added the node↔node capability exchange, which travels
+**inside** the fed channel's envelopes and never crosses this boundary — the
+relay stays clueless by construction; the grant rows stay planned —
+T-116/T-240):
 
 | Field | Source | Purpose |
 |---|---|---|
