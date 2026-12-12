@@ -60,6 +60,7 @@ from federation.config import NodeConfig, Recipient, load_node_config
 from federation.crypto import Crypto, CryptoError
 from federation.envelope import open as envelope_open
 from federation.errors import TaskTooLargeForRoute
+from federation.exchange import EXCHANGE_TYPE, ExchangeManager
 from federation.fairuse import FairUseRegistry
 from federation.index import (
     MetadataIndex,
@@ -101,6 +102,7 @@ HEARTBEAT_INTERVAL = 30.0      # seconds, like the node daemon
 CLAIM_INTERVAL = 2.0           # poll the scheduler for claimable stages
 SYNC_INTERVAL = 5.0            # outbox→inbox sweep per transport
 INBOX_INTERVAL = 1.0           # drain the inboxes
+EXCHANGE_INTERVAL = 60.0       # T-114 capability-exchange cadence (fed channel)
 _SHUTDOWN_GRACE = 5.0          # join timeout per thread
 
 # The synthetic capability this FedNode advertises to its local relay.
@@ -234,6 +236,7 @@ class FederationDaemon:
         index: "MetadataIndex | None" = None,
         registry: TransportRegistry | None = None,     # T-109 transport registry
         pairing: "PairingManager | None" = None,       # T-113 pairing gate
+        exchange: "ExchangeManager | None" = None,     # T-114 capability exchange
     ) -> None:
         self.client = client
         self.cfg = cfg
@@ -280,11 +283,20 @@ class FederationDaemon:
         # the node-level state.db + the identity key from node.yaml.
         self.pairing = pairing
 
+        # T-114: the capability-exchange heartbeat. ``None`` = inert (no
+        # exchange sent, inbound exchanges skipped with a warning). ``main``
+        # wires it with the node-level state.db (shared with the pairing
+        # store — the dedupe state and the remote catalog are durable).
+        self.exchange = exchange
+
         iv = intervals or {}
         self.heartbeat_interval = iv.get("heartbeat", HEARTBEAT_INTERVAL)
         self.claim_interval = iv.get("claim", CLAIM_INTERVAL)
         self.sync_interval = iv.get("sync", SYNC_INTERVAL)
         self.inbox_interval = iv.get("inbox", INBOX_INTERVAL)
+        # T-114: the exchange cadence (daemon default; a per-recipient
+        # ``exchange_interval`` override wins per recipient).
+        self.exchange_interval = float(iv.get("exchange", EXCHANGE_INTERVAL))
 
         # T-103: TTL for the index prune sweep (seconds). Default 7 days —
         # long enough for forensics, short enough to bound the index. The
@@ -312,6 +324,16 @@ class FederationDaemon:
         self._transports: dict[str, TransportLike] = {}
         # Per-recipient Crypto (T-101), built lazily alongside transports.
         self._cryptos: dict[str, Crypto | None] = {}
+
+        # T-114: per-recipient exchange due times (``time.monotonic``) — a
+        # recipient is sent at most one exchange per interval; only a
+        # successful send arms the due time, so skipped recipients retry on
+        # the next tick (e.g. right after their handshake pinned a key).
+        self._exchange_due: dict[str, float] = {}
+        # Exchange observability counters (status file).
+        self.exchanges_sent = 0
+        self.exchanges_received = 0
+        self.exchanges_deduped = 0
 
         # Observability counters (status file / smoke test).
         self.tasks_forwarded = 0
@@ -794,6 +816,35 @@ class FederationDaemon:
                         self.index.mark_processed(message_id)
                     except Exception as exc:  # noqa: BLE001
                         log.debug("index mark_processed %s: %s", message_id, exc)
+        elif etype == EXCHANGE_TYPE or direction == EXCHANGE_TYPE:
+            # T-114: a capability-exchange heartbeat — same channel as the
+            # tasks, same decrypt/dedupe machinery, but never the task paths.
+            if self.exchange is None:
+                log.info(
+                    "exchange message_id=%s ignored: the capability exchange "
+                    "is not wired (no exchange manager) — skipping",
+                    message_id,
+                )
+                action = "skipped"
+            else:
+                try:
+                    action = self.exchange.process_exchange(envelope)
+                    if action == "exchange":
+                        self.exchanges_received += 1
+                    elif action == "duplicate":
+                        self.exchanges_received += 1
+                        self.exchanges_deduped += 1
+                except Exception as exc:  # noqa: BLE001 — a bad exchange must not kill the drain
+                    log.error(
+                        "exchange processing failed for message_id=%s: %s",
+                        message_id, exc,
+                    )
+                    action = "skipped"
+                if self.index is not None:
+                    try:
+                        self.index.mark_processed(message_id)
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("index mark_processed %s: %s", message_id, exc)
         elif direction == "forward" or etype == "task":
             # Remote sent us a task → re-submit as a normal task into our
             # own relay. The remote's stage_id rides in ``remote_task_id``
@@ -1210,6 +1261,12 @@ class FederationDaemon:
                 }
             ),
             "spoof_alarms": self.pairing.spoof_alarms if self.pairing else 0,
+            # T-114: the capability-exchange counters (fed-side channel).
+            "exchange": {
+                "sent": self.exchanges_sent,
+                "received": self.exchanges_received,
+                "duplicates": self.exchanges_deduped,
+            },
             "pending_replies": sum(
                 len(v) for v in self._forwarded_stages.values()
             ),
@@ -1490,6 +1547,178 @@ class FederationDaemon:
         return sent
 
 
+    # ------------------------------------------------------------------ #
+    # T-114: the capability-exchange heartbeat
+    # ------------------------------------------------------------------ #
+
+    def _exchange_loop(self) -> None:
+        """Thread 5: the fed-side capability-exchange heartbeat (T-114).
+
+        Wakes at the shortest configured exchange interval and sends each
+        recipient its due exchange (at most one per interval). An inbound
+        exchange never comes through here — the inbox drain processes it.
+        """
+        while not self._stop_event.is_set():
+            try:
+                self._exchange_cycle()
+            except Exception as exc:  # noqa: BLE001 — the exchange must not kill the loop
+                log.error("exchange cycle failed: %s", exc)
+            self._sleep(self._exchange_tick_interval())
+
+    def _exchange_tick_interval(self) -> float:
+        """The loop cadence: the shortest interval any recipient is due on."""
+        cadence = self.exchange_interval
+        for recipient in self.fed_config.recipients:
+            override = recipient.exchange_interval
+            if override is not None and 0 < override < cadence:
+                cadence = override
+        return max(0.1, cadence)
+
+    def _exchange_cycle(self) -> int:
+        """Send the due capability exchanges; returns how many were sent.
+
+        T-114, sender side: at most one exchange per recipient per interval —
+        a recipient reachable over several transports is deduplicated to one
+        exchange that carries all its routes (in the payload's ``routes``
+        field). The cadence is a federation property: the per-recipient
+        ``exchange_interval`` override wins, the daemon default otherwise.
+
+        The send is skipped — without arming the due time — when the route's
+        transport is not registered (the manifest gate, T-118) or when no
+        recipient crypto can be resolved (S-7: the exchange travels
+        encrypted, like every other message; there is no plaintext leg).
+        """
+        if self.exchange is None:
+            return 0
+        sent = 0
+        now = time.monotonic()
+        for recipient in self.fed_config.recipients:
+            if self._exchange_due.get(recipient.id, 0.0) > now:
+                continue
+            if self._send_exchange(recipient):
+                interval = (
+                    recipient.exchange_interval
+                    if recipient.exchange_interval is not None
+                    else self.exchange_interval
+                )
+                self._exchange_due[recipient.id] = time.monotonic() + interval
+                sent += 1
+        return sent
+
+    def _send_exchange(self, recipient: Recipient) -> bool:
+        """Write one exchange envelope for ``recipient`` into its outbox.
+
+        The route is the recipient's first registered route (the same route a
+        forward task would take); the envelope carries the recipient's every
+        configured route (deduplication evidence for the peer). Only the
+        ``federation.offer`` entries with ``fed: true`` travel (T-116
+        expose), plus this recipient's configured open subscriptions.
+        """
+        if self.exchange is None:
+            return False
+        route = ""
+        for candidate in recipient.routes:
+            if self.registry.route_for(candidate) is not None:
+                route = candidate
+                break
+        if not route:
+            log.info(
+                "exchange for recipient %r skipped: no registered transport "
+                "among its routes (manifest gate)",
+                recipient.id,
+            )
+            return False
+        manifest = self.registry.route_for(route)
+        assert manifest is not None  # just resolved above
+        _t_inbox, outbox = transport_dirs(manifest.name)[:2]
+        if not outbox.is_dir():
+            log.error(
+                "transport %r is registered but its outbox directory is "
+                "missing — re-register the transport to recreate it",
+                manifest.name,
+            )
+            return False
+        crypto = self._ensure_recipient_crypto(recipient)
+        if crypto is None:
+            # S-7: no crypto → no exchange. The handshake (T-113) pins the
+            # key that makes the sealed channel available.
+            log.info(
+                "exchange for recipient %r skipped: no recipient crypto "
+                "resolved — the exchange travels encrypted, like every "
+                "other message",
+                recipient.id,
+            )
+            return False
+        envelope = self.exchange.exchange_envelope(
+            route=route,
+            offers=self._fed_offers(),
+            subscriptions=list(recipient.subscriptions),
+            routes=list(recipient.routes),
+        )
+        dest = self._outbox_path(outbox, envelope["message_id"])
+        atomic_write_json(dest, envelope)
+        # Same-channel bookkeeping as task forwards: the lifecycle tracker +
+        # the metadata index (no correlation — an exchange names no stage).
+        message_id = envelope["message_id"]
+        lc = Lifecycle(message_id=message_id, state=MessageState.CREATED)
+        try:
+            self.lifecycle.register(lc)
+            lc.queued()
+        except Exception:  # noqa: BLE001 — bookkeeping must not fail the send
+            pass
+        if self.index is not None:
+            try:
+                self.index.insert(
+                    message_id,
+                    state=MessageState.QUEUED,
+                    type=EXCHANGE_TYPE,
+                    remote=recipient.id,
+                    created_at=envelope.get("created_at"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("index insert (exchange) failed for %s: %s", message_id, exc)
+        self.exchanges_sent += 1
+        log.info(
+            "EXCHANGE_SENT message_id=%s recipient=%s route=%s offers=%d "
+            "subscriptions=%d routes=%d",
+            message_id, recipient.id, route,
+            len(envelope["payload"]["offers"]),
+            len(envelope["payload"]["subscriptions"]),
+            len(envelope["payload"]["routes"]),
+        )
+        return True
+
+    def _fed_offers(self) -> list[dict[str, Any]]:
+        """The federation-visible offer entries (T-116: ``offer[].fed``).
+
+        Entries with a truthy ``fed`` flag travel verbatim (a later limit
+        field rides along); everything else stays local.
+        """
+        return [dict(e) for e in self.fed_config.offer if e.get("fed")]
+
+    def _ensure_recipient_crypto(self, recipient: Recipient) -> Crypto | None:
+        """Resolve (and cache) the recipient crypto for the sealed channel.
+
+        Mirrors ``_get_transport``'s wiring: the factory result is cached in
+        ``_cryptos`` (the pinned key wins in production); a ``None`` factory
+        means crypto is never resolvable.
+        """
+        crypto = self._cryptos.get(recipient.id)
+        if crypto is not None:
+            return crypto
+        if self.crypto_factory is None:
+            return None
+        if recipient.id in self._cryptos:
+            # A cached None: the factory already resolved nothing for it.
+            return None
+        try:
+            crypto = self.crypto_factory(recipient)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("crypto factory failed for recipient %s: %s", recipient.id, exc)
+            crypto = None
+        self._cryptos[recipient.id] = crypto
+        return crypto
+
     def _inbox_loop(self) -> None:
         """Thread 4: drain the ``_self`` inbox + every transport's inbox.
 
@@ -1574,6 +1803,7 @@ class FederationDaemon:
             ("claim", self._claim_loop),
             ("sync", self._sync_loop),
             ("inbox", self._inbox_loop),
+            ("exchange", self._exchange_loop),
         ):
             t = threading.Thread(target=target, daemon=True, name=name)
             t.start()
@@ -1721,6 +1951,13 @@ def main(argv: list[str] | None = None) -> int:
             identity_sk=identity_sk,
             index=pairing_store,
         )
+        # T-114: the exchange shares the pairing's node-level state.db —
+        # the dedupe state and the remote capability catalog are durable.
+        from federation.exchange import ExchangeManager
+
+        exchange = ExchangeManager(
+            cluster_id=fed_config.node_name, index=pairing_store
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"federation-daemon: failed to initialise the pairing gate: {exc}",
               file=sys.stderr)
@@ -1734,6 +1971,7 @@ def main(argv: list[str] | None = None) -> int:
         forward_caps=forward_caps,
         transport_factory=_build_transport_factory(cfg),
         pairing=pairing,
+        exchange=exchange,
         # T-113: the handshake provides the recipient key (pinned after the
         # relay's approval); the manual ``age_recipient`` stays the fallback.
         crypto_factory=make_recipient_crypto_factory(

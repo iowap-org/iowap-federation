@@ -57,12 +57,24 @@ class Recipient:
 
     ``routes`` are ``<transport>~<recipient>`` strings (see
     :mod:`federation.routing`).
+
+    T-114: ``subscriptions`` are this node's open subscription requests
+    toward that cluster (the exchange heartbeat carries them as the
+    ``subscriptions`` payload field — verbatim entries), and
+    ``exchange_interval`` is the optional per-recipient cadence of that
+    heartbeat in seconds (a federation property, never a transport one;
+    ``None`` = the daemon default).
     """
 
     id: str
     age_recipient: str = ""
     routes: tuple[str, ...] = ()
     http_token: str = ""
+    # T-114: the open subscription requests we tell this cluster about
+    # (``<capability>`` strings or verbatim dicts).
+    subscriptions: tuple[Any, ...] = ()
+    # T-114: per-recipient exchange cadence override (seconds; None = default)
+    exchange_interval: float | None = None
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -76,6 +88,15 @@ class Recipient:
         for raw in routes:
             parse_route(raw)
         object.__setattr__(self, "routes", routes)
+        object.__setattr__(self, "subscriptions", tuple(self.subscriptions))
+        if self.exchange_interval is not None:
+            interval = float(self.exchange_interval)
+            if interval <= 0:
+                raise ValueError(
+                    f"recipient {self.id!r}: exchange_interval must be > 0 "
+                    f"(seconds), got {self.exchange_interval!r}"
+                )
+            object.__setattr__(self, "exchange_interval", interval)
 
 
 @dataclass
@@ -197,6 +218,9 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
                 age_recipient=str(age_recipient),
                 routes=tuple(str(r) for r in routes),
                 http_token=http_token,
+                # T-114: open subscription requests + exchange cadence
+                subscriptions=tuple(entry.get("subscriptions") or ()),
+                exchange_interval=entry.get("exchange_interval"),
             )
         )
 

@@ -44,6 +44,7 @@ whole statement so we get serialised access without relying on WAL.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -125,6 +126,36 @@ CREATE TABLE IF NOT EXISTS pairings (
 );
 CREATE INDEX IF NOT EXISTS idx_pairings_cluster ON pairings(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_pairings_state   ON pairings(state);
+-- T-114 capability exchange: the receiver-side dedupe state (one row per
+-- sender cluster — identical content is applied once, whichever transport,
+-- replay or re-send delivered it) plus the remote capability catalog the
+-- exchanges mirror in (per-(cluster, capability) primary keys: a capability
+-- is ONE row per cluster, never a double entry). Replace-mode: a fresh
+-- exchange for a cluster replaces its whole previous set.
+CREATE TABLE IF NOT EXISTS exchanges (
+    cluster_id    TEXT PRIMARY KEY,
+    content_hash  TEXT NOT NULL,
+    sender_routes TEXT,               -- JSON list: the sender's routes toward us
+    arrival_route TEXT,               -- the route the last exchange ran on
+    applied_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS remote_offers (
+    cluster_id TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    offer      TEXT,                  -- verbatim JSON of the offer entry
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_remote_offers_cluster ON remote_offers(cluster_id);
+CREATE TABLE IF NOT EXISTS remote_subscriptions (
+    cluster_id   TEXT NOT NULL,
+    capability   TEXT NOT NULL,
+    subscription TEXT,                -- verbatim JSON of the subscription entry
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_remote_subscriptions_cluster
+    ON remote_subscriptions(cluster_id);
 """
 
 
@@ -805,6 +836,176 @@ class MetadataIndex:
                 (transport, cluster_id, direction),
             )
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------ #
+    # capability exchange (T-114) — dedupe state + remote catalog
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _offer_capability(entry: Any) -> str:
+        """The capability key of an offer/subscription entry (name wins)."""
+        if isinstance(entry, dict):
+            return str(entry.get("name") or entry.get("capability") or "")
+        if isinstance(entry, str):
+            return entry
+        return ""
+
+    def exchange_state(self, cluster_id: str) -> dict[str, Any] | None:
+        """The last processed exchange of a sender cluster, or ``None``."""
+        if not cluster_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM exchanges WHERE cluster_id = ?", (cluster_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            routes = json.loads(row["sender_routes"]) if row["sender_routes"] else []
+        except (json.JSONDecodeError, TypeError):
+            routes = []
+        return {
+            "cluster_id": row["cluster_id"],
+            "content_hash": row["content_hash"],
+            "sender_routes": routes,
+            "arrival_route": row["arrival_route"] or "",
+            "applied_at": row["applied_at"],
+        }
+
+    def record_exchange(
+        self,
+        cluster_id: str,
+        content_hash: str,
+        *,
+        sender_routes: list[Any] | None = None,
+        arrival_route: str = "",
+    ) -> bool:
+        """Upsert the dedupe state of a sender cluster (INSERT OR REPLACE)."""
+        if not cluster_id:
+            raise ValueError("cluster_id must be non-empty")
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR REPLACE INTO exchanges "
+                "(cluster_id, content_hash, sender_routes, arrival_route, applied_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    cluster_id,
+                    content_hash,
+                    json.dumps(sender_routes or [], sort_keys=True),
+                    arrival_route,
+                    _utcnow_iso(),
+                ),
+            )
+            return cur.rowcount > 0
+
+    def _replace_remote_entries(
+        self,
+        table: str,
+        cluster_id: str,
+        entries: list[Any],
+        *,
+        column: str,
+    ) -> int:
+        """Replace one cluster's mirrored entries (transactional, one lock)."""
+        stored: list[tuple[str, str]] = []
+        for entry in entries:
+            capability = self._offer_capability(entry)
+            if not capability:
+                log.warning("skipping unnamed %s entry for %s", table, cluster_id)
+                continue
+            stored.append(
+                (capability, json.dumps(entry, sort_keys=True, default=str))
+            )
+        with self._lock:
+            self._conn.execute(
+                f"DELETE FROM {table} WHERE cluster_id = ?", (cluster_id,)
+            )
+            ts = _utcnow_iso()
+            for capability, blob in stored:
+                self._conn.execute(
+                    f"INSERT INTO {table} "
+                    f"(cluster_id, capability, {column}, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (cluster_id, capability, blob, ts),
+                )
+            return len(stored)
+
+    def replace_remote_offers(self, cluster_id: str, offers: list[Any]) -> int:
+        """Mirror a sender's offered capabilities, replacing its whole set.
+
+        Key (cluster_id, capability): a capability reachable over several
+        routes or arriving twice is ONE row (T-114 dedupe at the storage
+        layer). Returns the number of stored offers.
+        """
+        return self._replace_remote_entries(
+            "remote_offers", cluster_id, list(offers or []), column="offer"
+        )
+
+    def replace_remote_subscriptions(
+        self, cluster_id: str, subscriptions: list[Any]
+    ) -> int:
+        """Mirror a sender's open subscriptions, replacing its whole set."""
+        return self._replace_remote_entries(
+            "remote_subscriptions", cluster_id, list(subscriptions or []),
+            column="subscription",
+        )
+
+    @staticmethod
+    def _remote_entries(
+        rows: list[sqlite3.Row], *, column: str, extra: str
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                blob = json.loads(row[column]) if row[column] else None
+            except (json.JSONDecodeError, TypeError):
+                blob = row[column]
+            out.append(
+                {
+                    "cluster_id": row["cluster_id"],
+                    "capability": row["capability"],
+                    extra: blob,
+                    "updated_at": row["updated_at"],
+                }
+            )
+        return out
+
+    def remote_offers(
+        self, cluster_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The mirrored remote offers (all clusters when ``None``)."""
+        with self._lock:
+            if cluster_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_offers WHERE cluster_id = ? "
+                    "ORDER BY cluster_id, capability",
+                    (cluster_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_offers ORDER BY cluster_id, capability"
+                ).fetchall()
+        return self._remote_entries(rows, column="offer", extra="offer")
+
+    def remote_subscriptions(
+        self, cluster_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The mirrored remote open subscriptions (all clusters when ``None``)."""
+        with self._lock:
+            if cluster_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_subscriptions WHERE cluster_id = ? "
+                    "ORDER BY cluster_id, capability",
+                    (cluster_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_subscriptions "
+                    "ORDER BY cluster_id, capability"
+                ).fetchall()
+        return self._remote_entries(
+            rows, column="subscription", extra="subscription"
+        )
 
     # ------------------------------------------------------------------ #
     # maintenance
