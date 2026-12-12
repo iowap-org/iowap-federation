@@ -366,15 +366,30 @@ class SizeGuard:
 
 
 # ---------------------------------------------------------------------------
-# Convenience: derive a Crypto from a Peer record
+# Convenience: derive a Crypto from a Recipient record (T-118)
 # ---------------------------------------------------------------------------
+
+def crypto_for_recipient(local_sk: bytes, recipient: Any) -> Crypto:
+    """Build a :class:`Crypto` from a :class:`federation.config.Recipient`.
+
+    The recipient carries ``age_recipient`` — the remote's public key (one
+    key per recipient, transport-independent). A recipient without a key
+    (legacy/plaintext pairing; T-118) cannot be used for crypto: raises
+    :class:`CryptoError` so the caller falls back to plaintext mode.
+    """
+    pk_b64 = getattr(recipient, "age_recipient", None) or ""
+    rid = getattr(recipient, "id", "?")
+    if not pk_b64:
+        raise CryptoError(f"recipient {rid!r} has no age_recipient (no key pinned yet)")
+    pk = _decode_key(pk_b64)
+    return Crypto(local_sk, pk)
+
 
 def crypto_for_peer(local_sk: bytes, peer: Any) -> Crypto:
     """Build a :class:`Crypto` from a :class:`federation.config.Peer`.
 
-    The peer record carries ``peer_public_key`` (the remote's X25519 pk) and
-    optionally ``my_public_key`` (for symmetry / logging). We only need the
-    remote pk + our local sk.
+    RETIRED with the peer model (T-118 — use :func:`crypto_for_recipient`).
+    Kept only for the dual-read window.
     """
     pk_b64 = getattr(peer, "peer_public_key", None)
     if not pk_b64:

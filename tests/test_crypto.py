@@ -35,7 +35,7 @@ from federation.crypto import (
     ReplayCache,
     SizeError,
     SizeGuard,
-    crypto_for_peer,
+    crypto_for_recipient,
     decode_public_key,
     decode_wire,
     encode_public_key,
@@ -483,38 +483,40 @@ class TestEnvelope:
 
 
 # --------------------------------------------------------------------- #
-# crypto_for_peer (config integration)
+# crypto_for_recipient (config integration, T-118)
 # --------------------------------------------------------------------- #
 
-class TestCryptoForPeer:
-    def test_crypto_for_peer(self, ab_keypair):
-        from federation.config import Peer
+class TestCryptoForRecipient:
+    def test_builds_crypto_from_recipient_age_key(self, ab_keypair):
+        from federation.config import Recipient
 
-        peer = Peer(
+        recipient = Recipient(
             id="fed-b",
-            endpoint="https://fed-b:8791",
-            token="fed_t_secret",
-            peer_public_key=encode_public_key(ab_keypair["pk_a"]),
+            age_recipient=encode_public_key(ab_keypair["pk_a"]),
+            routes=("http~https://fed-b:8791",),
         )
-        c = crypto_for_peer(ab_keypair["sk_b"], peer)
+        c = crypto_for_recipient(ab_keypair["sk_b"], recipient)
         assert c.remote_fingerprint == public_key_fingerprint(ab_keypair["pk_a"])
 
-    def test_crypto_for_peer_missing_key(self):
-        from federation.config import Peer
+    def test_recipient_without_age_key_raises(self):
+        from federation.config import Recipient
 
-        peer = Peer(id="fed-b", endpoint="https://fed-b", token="t")
-        with pytest.raises(CryptoError):
-            crypto_for_peer(b"\x00" * 32, peer)
-
-    def test_crypto_for_peer_bad_key(self, ab_keypair):
-        from federation.config import Peer
-
-        peer = Peer(
-            id="fed-b", endpoint="https://fed-b", token="t",
-            peer_public_key=base64.b64encode(b"not32bytes").decode(),
+        recipient = Recipient(
+            id="legacy-b", age_recipient="", routes=("http~https://b",),
         )
         with pytest.raises(CryptoError):
-            crypto_for_peer(ab_keypair["sk_b"], peer)
+            crypto_for_recipient(b"\x00" * 32, recipient)
+
+    def test_invalid_age_key_raises(self, ab_keypair):
+        from federation.config import Recipient
+
+        recipient = Recipient(
+            id="fed-b",
+            age_recipient=base64.b64encode(b"not32bytes").decode(),
+            routes=("http~https://b",),
+        )
+        with pytest.raises(CryptoError):
+            crypto_for_recipient(ab_keypair["sk_b"], recipient)
 
 
 # --------------------------------------------------------------------- #
