@@ -3,9 +3,10 @@
 > **Concept source of truth:** [iowap-docs → federation/concept.md](https://github.com/iowap-org/iowap-docs/blob/main/federation/concept.md)
 > (readable live at any relay: `/relay/v2/docs/federation-concept`).
 >
-> **Implementation status (canonical: "V1 forward path implemented; result
-> return leg open"):** the V1 forward path is implemented in this
-> repo (`federation/` package, forward-path tasks done, test suite in
+> **Implementation status (canonical: "V1 forward path implemented; sync
+> return implemented; async return leg open"):** the V1 forward path and the
+> durable sync return are implemented in this
+> repo (`federation/` package, test suite in
 > `tests/`); the section-by-section status table lives further below.
 > Framework-internal APIs for developing against the node framework:
 > [framework-ref.md](framework-ref.md).
@@ -17,11 +18,13 @@
 | Transport wrapper (Inbox/Outbox, transport-agnostic) | implemented |
 | Task forward/export path | implemented |
 | Return path — sync (reply envelope in inbox completes the claimed stage) | implemented (T-110) |
-| Return path — async result leg (`GET /fed/v1/results/{id}` polling) | open — endpoint returns 501 until T-102 (`get_results` in `federation/listener.py`) |
+| Return path — async result leg (`GET /fed/v1/results/{id}` polling) | open — endpoint returns 501 (`get_results` in `federation/listener.py`); owned by board row T-249 |
 | End-to-end encryption on the fed channel | implemented per message (`crypto_box`, T-101) |
 | Route addressing (`<transport>~<recipient>`) | implemented (T-109) |
 | Transport self-registration + `max_task_bytes` | implemented (T-109) |
 | Durable reply correlation (survives restart) | implemented (T-110) |
+| Pairing handshake (hello → dashboard approve → key pinning) | specified 2026-12-12 — hello per transport × partner (cluster id + fingerprint), approve in the relay dashboard; open (T-113) |
+| Capability namespacing | form fixed 2026-12-12 (`federation:<cluster-id>:<capability>`); not implemented (T-117) |
 | Enforcement of E2EE across all peers | open — a listener without crypto config still accepts plaintext envelopes (both modes coexist, see `federation/listener.py`) |
 
 The status table above mirrors the project board —
@@ -73,13 +76,15 @@ grant model is described in the concept page):
 
 | Field | Source | Purpose |
 |---|---|---|
-| `peers[]` / routes | `federation.recipients` in node.yaml | which recipients the node can address, over which transport |
+| `recipients[]` / routes | `federation.recipients` in node.yaml (T-118 migration) | which recipients the node can address, over which transport |
 | exposed capabilities | `offer[].fed: true` | which of the node's own capabilities may leave via federation |
 | open subscription requests | received over the fed channel | which remote capabilities the node wants to import |
+| pairing state | hello per transport × partner (cluster id + fingerprint) | pending/approved pairing requests surfaced for dashboard approval (concept step 1) |
 | `fed_grants[]` (response) | server | which capabilities are released, for whom, with which limits |
 
 **Prerequisite:** namespacing of imported capabilities
-(`federation:<relay-name>:<capability>`) is specified in the concept page but
-**not implemented** — `grep -rn "federation:" federation/` returns no hits in
-the Python package. Until it exists, an imported `image.mflux` would collide
-with a local capability of the same name.
+(`federation:<cluster-id>:<capability>`, form fixed 2026-12-12) is specified
+in the concept page but **not implemented** — `grep -rn "federation:"
+federation/` returns no hits in the Python package. Until it exists, an
+imported `image.mflux` would collide with a local capability of the same
+name.

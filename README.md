@@ -6,13 +6,14 @@ A specialized IOWAP node that lets one relay use another relay's capabilities
 without the relays ever knowing each other exist. Built on the Inbox/Outbox
 message pattern with message-layer end-to-end encryption.
 
-> **Status:** V1 forward path implemented; result return leg open (canonical
-> string — keep verbatim across repos; detail: "Implementation status" below
-> and in the umbrella board). Not yet wired end-to-end: the **result return
-> leg** (B → A reply delivery + results endpoint) and dashboard-driven
-> subscription management (T-098, moved to the server board). See
-> [docs/federation.md](docs/federation.md) → "Implementation status" and
-> "Open gaps".
+> **Status:** V1 forward path implemented; sync return implemented; async
+> return leg open (canonical string — keep verbatim across repos; detail:
+> "Implementation status" below and in the umbrella board). Not yet wired
+> end-to-end: the **asynchronous result return leg** (results traveling as
+> their own message; `GET /fed/v1/results` is a 501 stub) and enforcement
+> of E2EE across all peers; dashboard-driven subscription management lives
+> on the server board (successor of T-098). See
+> [docs/federation.md](docs/federation.md) → "Implementation status".
 
 ## What it does
 
@@ -122,7 +123,7 @@ The full design document lives in **[docs/federation.md](docs/federation.md)**.
 
 | Phase | Scope | Tasks | Status |
 |-------|-------|-------|--------|
-| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 | 🚧 in progress — T-094–T-103 done, T-104–T-105 open |
+| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, per-message E2EE, sync return, durable correlation done; handshake/recipient model, envelope-layer crypto, namespacing, grants, async leg open |
 | 23 | P2P discovery | T-106 | later |
 | 24 | Channel model / gateway | T-107 | later |
 
