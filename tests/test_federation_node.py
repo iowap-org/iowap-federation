@@ -1267,6 +1267,13 @@ def test_daemon_start_stop_smoke(fake_client, fed_config, isolated_fs):
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline and not fake_client.heartbeat_calls:
         time.sleep(0.02)
+    # The first heartbeat can fire before the sync thread's FIRST cycle
+    # (thread start order: heartbeat, claim, sync) — stopping that early
+    # would make the `transport.closed` assertion below a coin flip. The
+    # meaningful state to stop from is "sync wired the transport".
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not transport.outbox_calls:
+        time.sleep(0.02)
     d.stop()
     t.join(timeout=5)
     assert not t.is_alive()

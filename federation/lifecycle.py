@@ -175,6 +175,7 @@ EVENT_NAMES: frozenset[str] = frozenset(
         "MESSAGE_REJECTED",
         "MESSAGE_ARCHIVED",
         "MESSAGE_EXPIRED",
+        "PAIRING_SPOOF_ALARM",
     }
 )
 

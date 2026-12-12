@@ -4,8 +4,8 @@ Wraps the plaintext envelope schema from the master plan::
 
     {
       "message_id": "uuid4",        # jti — replay dedupe key
-      "type": "task" | "result",
-      "direction": "forward" | "reply",
+      "type": "task" | "result" | "handshake",   # handshake = T-113 hello
+      "direction": "forward" | "reply" | "handshake",
       "capability": "image.gen@fed-b",
       "remote_task_id": "...",       # optional correlation id
       "schema_hash": "...",          # optional interface fingerprint

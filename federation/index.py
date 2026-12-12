@@ -103,6 +103,28 @@ CREATE TABLE IF NOT EXISTS correlations (
     PRIMARY KEY (remote, remote_task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_correlations_message ON correlations(message_id);
+-- T-113 pairing gate: one row per Hello (Transport × Partner). The
+-- approve unit is the hello, so the key is (transport, cluster_id); a
+-- second channel (same cluster_id + same fingerprint on another
+-- transport) is its own row. States: pending/approved/attached/denied.
+-- ``direction`` separates the INBOUND hello (a remote pairing with us —
+-- our relay's dashboard decides it, keys are pinned on approval) from
+-- the OUTBOUND offer (our own hello, bookkeeping so it is offered once;
+-- never mirrored, never pinned). Default = inbound.
+CREATE TABLE IF NOT EXISTS pairings (
+    transport     TEXT NOT NULL,
+    cluster_id    TEXT NOT NULL,
+    direction     TEXT NOT NULL DEFAULT 'inbound',
+    fingerprint   TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    route         TEXT,
+    key_offer     TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (transport, cluster_id, direction)
+);
+CREATE INDEX IF NOT EXISTS idx_pairings_cluster ON pairings(cluster_id);
+CREATE INDEX IF NOT EXISTS idx_pairings_state   ON pairings(state);
 """
 
 
@@ -211,6 +233,20 @@ class MetadataIndex:
                 self._conn.execute(
                     "ALTER TABLE correlations "
                     "ADD COLUMN remote TEXT NOT NULL DEFAULT ''"
+                )
+            # T-113 migration: pairings tables created before the
+            # direction split have no ``direction`` column — add it and
+            # index the existing rows as inbound (they were inbound hellos).
+            p_cols = {
+                r["name"]
+                for r in self._conn.execute(
+                    "PRAGMA table_info(pairings)"
+                ).fetchall()
+            }
+            if p_cols and "direction" not in p_cols:
+                self._conn.execute(
+                    "ALTER TABLE pairings "
+                    "ADD COLUMN direction TEXT NOT NULL DEFAULT 'inbound'"
                 )
         # PRAGMAs for durability on cheap single-writer workloads.
         try:
@@ -613,6 +649,162 @@ class MetadataIndex:
                 f"SELECT COUNT(*) AS n FROM messages WHERE {where}", params
             ).fetchone()
             return int(row["n"]) if row else 0
+
+    # ------------------------------------------------------------------ #
+    # pairing gate (T-113) — one row per Hello (Transport × Partner)
+    # ------------------------------------------------------------------ #
+
+    DIRECTION_INBOUND = "inbound"
+    DIRECTION_OUTBOUND = "outbound"
+
+    @staticmethod
+    def _pairing_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "transport": row["transport"],
+            "cluster_id": row["cluster_id"],
+            # Rows from a pre-direction-split DB migrate as inbound.
+            "direction": row["direction"] if "direction" in row.keys() else "inbound",
+            "fingerprint": row["fingerprint"],
+            "state": row["state"],
+            "route": row["route"] or "",
+            "key_offer": row["key_offer"] or "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_pairing(
+        self,
+        *,
+        transport: str,
+        cluster_id: str,
+        fingerprint: str,
+        state: str,
+        route: str = "",
+        key_offer: str = "",
+        created_at: str | None = None,
+        direction: str = "inbound",
+    ) -> bool:
+        """Insert or replace one pairing row.
+
+        Key: ``(transport, cluster_id, direction)`` — the inbound hello (a
+        remote pairing with us) and the outbound offer (our own hello) are
+        different gate units on the same channel. ``created_at`` defaults to
+        now; on replace the original ``created_at`` is kept.
+        """
+        ts = created_at or _utcnow_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT created_at FROM pairings WHERE transport = ? "
+                "AND cluster_id = ? AND direction = ?",
+                (transport, cluster_id, direction),
+            ).fetchone()
+            if existing is not None and existing["created_at"]: 
+                ts = existing["created_at"]
+            cur = self._conn.execute(
+                "INSERT OR REPLACE INTO pairings "
+                "(transport, cluster_id, direction, fingerprint, state, "
+                " route, key_offer, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (transport, cluster_id, direction, fingerprint, state,
+                 route, key_offer, ts, _utcnow_iso()),
+            )
+            return cur.rowcount > 0
+
+    def pairing_get(
+        self,
+        transport: str,
+        cluster_id: str,
+        *,
+        direction: str = "inbound",
+    ) -> dict[str, Any] | None:
+        """Return one pairing row (default: the inbound hello), or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pairings WHERE transport = ? AND cluster_id = ? "
+                "AND direction = ?",
+                (transport, cluster_id, direction),
+            ).fetchone()
+        return self._pairing_row_to_dict(row) if row else None
+
+    def pairings_for_cluster(self, cluster_id: str) -> list[dict[str, Any]]:
+        """All pairing rows for one remote cluster (every transport).
+
+        Both directions are returned; callers that care about the inbound
+        hello (pinning, spoof checks, mirror) filter on ``direction``.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pairings WHERE cluster_id = ? "
+                "ORDER BY created_at ASC",
+                (cluster_id,),
+            ).fetchall()
+        return [self._pairing_row_to_dict(r) for r in rows]
+
+    def pairings_by_state(
+        self,
+        state: str,
+        *,
+        direction: str = "inbound",
+    ) -> list[dict[str, Any]]:
+        """All pairing rows in ``state`` (default: inbound only).
+
+        The heartbeat mirror reads inbound/pending; the pairing cycle reads
+        outbound offers with ``direction="outbound"``.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pairings WHERE state = ? AND direction = ? "
+                "ORDER BY created_at ASC",
+                (state, direction),
+            ).fetchall()
+        return [self._pairing_row_to_dict(r) for r in rows]
+
+    def update_pairing_state(
+        self,
+        transport: str,
+        cluster_id: str,
+        state: str,
+        *,
+        direction: str = "inbound",
+    ) -> bool:
+        """Set a pairing's state (+ ``updated_at``). ``False`` if unknown."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pairings SET state = ?, updated_at = ? "
+                "WHERE transport = ? AND cluster_id = ? AND direction = ?",
+                (state, _utcnow_iso(), transport, cluster_id, direction),
+            )
+            return cur.rowcount > 0
+
+    def pairing_state_counts(
+        self,
+        *,
+        direction: str = "inbound",
+    ) -> dict[str, int]:
+        """Row counts per pairing state (status-file summary)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT state, COUNT(*) AS n FROM pairings WHERE direction = ? "
+                "GROUP BY state",
+                (direction,),
+            ).fetchall()
+        return {str(r["state"]): int(r["n"]) for r in rows}
+
+    def delete_pairing(
+        self,
+        transport: str,
+        cluster_id: str,
+        *,
+        direction: str = "inbound",
+    ) -> bool:
+        """Remove one pairing row. Returns ``True`` if removed."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM pairings WHERE transport = ? AND cluster_id = ? "
+                "AND direction = ?",
+                (transport, cluster_id, direction),
+            )
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------------ #
     # maintenance

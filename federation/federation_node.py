@@ -76,6 +76,11 @@ from federation.lifecycle import (
     emit_event,
 )
 from federation.manifest import TransportManifest
+from federation.pairing import (
+    HANDSHAKE_TYPE,
+    PairingManager,
+    RESPONSE_FIELD,
+)
 from federation.paths import (
     archive_dir as _archive_dir,
     ensure_federation_dirs,
@@ -152,7 +157,10 @@ class RelayClientLike(Protocol):
     base_url: str
 
     def heartbeat(
-        self, caps: list[dict[str, Any]], in_flight: dict[str, int]
+        self,
+        caps: list[dict[str, Any]],
+        in_flight: dict[str, int],
+        pairings: list[dict[str, Any]] | None = ...,
     ) -> dict[str, Any]: ...
 
     def claim(self, capability: str) -> dict[str, Any] | None: ...
@@ -225,6 +233,7 @@ class FederationDaemon:
         retry_policy: RetryPolicy | None = None,
         index: "MetadataIndex | None" = None,
         registry: TransportRegistry | None = None,     # T-109 transport registry
+        pairing: "PairingManager | None" = None,       # T-113 pairing gate
     ) -> None:
         self.client = client
         self.cfg = cfg
@@ -265,6 +274,11 @@ class FederationDaemon:
         # NOT ``self.base_dir`` (decision D-02); tests run on bare tmp_path
         # without patching BASE_DIR and base_dir ≠ federation_root().
         self.registry = registry or TransportRegistry(federation_root())
+
+        # T-113: the pairing gate. ``None`` = inert (no handshake processing;
+        # inbound hellos are skipped with a warning). ``main`` wires it with
+        # the node-level state.db + the identity key from node.yaml.
+        self.pairing = pairing
 
         iv = intervals or {}
         self.heartbeat_interval = iv.get("heartbeat", HEARTBEAT_INTERVAL)
@@ -756,7 +770,31 @@ class FederationDaemon:
             except Exception as exc:  # noqa: BLE001
                 log.debug("index insert (inbox) failed for %s: %s", message_id, exc)
 
-        if direction == "forward" or etype == "task":
+        if etype == HANDSHAKE_TYPE:
+            # T-113: a hello goes through the pairing gate — never the task
+            # paths, never key pinning without the relay's approval.
+            if self.pairing is None:
+                log.info(
+                    "hello message_id=%s ignored: the pairing gate is not "
+                    "wired (no pairing manager) — skipping",
+                    message_id,
+                )
+                action = "skipped"
+            else:
+                try:
+                    action = self.pairing.process_hello(envelope)
+                except Exception as exc:  # noqa: BLE001 — a bad hello must not kill the drain
+                    log.error(
+                        "hello processing failed for message_id=%s: %s",
+                        message_id, exc,
+                    )
+                    action = "skipped"
+                if self.index is not None:
+                    try:
+                        self.index.mark_processed(message_id)
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("index mark_processed %s: %s", message_id, exc)
+        elif direction == "forward" or etype == "task":
             # Remote sent us a task → re-submit as a normal task into our
             # own relay. The remote's stage_id rides in ``remote_task_id``
             # so a later result can correlate back.
@@ -1163,6 +1201,15 @@ class FederationDaemon:
             "tasks_forwarded": self.tasks_forwarded,
             "tasks_submitted": self.tasks_submitted,
             "stages_completed": self.stages_completed,
+            # T-113: the pairing gate summary (all zeros without a gate).
+            "pairings": (
+                self.pairing.pairing_counts() if self.pairing is not None
+                else {
+                    "pending": 0, "approved": 0, "attached": 0,
+                    "denied": 0, "offered": 0,
+                }
+            ),
+            "spoof_alarms": self.pairing.spoof_alarms if self.pairing else 0,
             "pending_replies": sum(
                 len(v) for v in self._forwarded_stages.values()
             ),
@@ -1218,22 +1265,116 @@ class FederationDaemon:
 
     def _heartbeat_loop(self) -> None:
         """Thread 1: heartbeat ``federation`` + approved forward caps."""
+        while not self._stop_event.is_set():
+            self._heartbeat_once()
+            self._sleep(self.heartbeat_interval + backoff_of(self.client))
+
+    def _heartbeat_once(self) -> None:
+        """One heartbeat iteration (tests drive it directly).
+
+        Sends capabilities + the in-flight map, **plus the pairing mirror**
+        (T-113): pending pairing requests travel as the ``pairings`` field.
+        The response is consumed for ``pairing_decisions`` — an approved
+        decision makes the daemon pin the keys (inside the pairing manager)
+        and invalidate the recipient crypto caches.
+        """
         caps = [{"name": FEDERATION_CAP, "claimable": True}] + [
             {"name": c, "claimable": True} for c in self.forward_caps
         ]
-        while not self._stop_event.is_set():
-            error: str | None = None
-            try:
-                self.client.maybe_refresh_token()
-                inflight = self._in_flight_map()
-                hb = self.client.heartbeat(caps, inflight)
-                self.last_heartbeat_status = str(hb.get("status", "ok"))
-                log.info("heartbeat %s", self.last_heartbeat_status)
-            except Exception as exc:  # noqa: BLE001 — daemon must survive
-                error = str(exc)
-                log.error("heartbeat error: %s", exc)
-            self._write_status(error=error)
-            self._sleep(self.heartbeat_interval + backoff_of(self.client))
+        error: str | None = None
+        try:
+            self.client.maybe_refresh_token()
+            inflight = self._in_flight_map()
+            pairings = (
+                self.pairing.mirror_requests() if self.pairing is not None else []
+            )
+            hb = self._heartbeat_call(caps, inflight, pairings)
+            self.last_heartbeat_status = str(hb.get("status", "ok"))
+            log.info("heartbeat %s", self.last_heartbeat_status)
+            self._apply_pairing_decisions(hb)
+        except Exception as exc:  # noqa: BLE001 — daemon must survive
+            error = str(exc)
+            log.error("heartbeat error: %s", exc)
+        self._write_status(error=error)
+
+    def _heartbeat_call(
+        self,
+        caps: list[dict[str, Any]],
+        in_flight: dict[str, int],
+        pairings: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Call the relay client's heartbeat, with the pairing mirror.
+
+        The mirror rides an optional ``pairings`` kwarg (T-113 contract, to
+        be consumed by the server's T-242/T-244). A client without that
+        kwarg (pre-T-113 signature) still heartbeats: the mirror is dropped
+        and the next cycle retries. Nothing key-shaped ever leaves the node.
+        """
+        if not pairings:
+            return self.client.heartbeat(caps, in_flight)
+        try:
+            return self.client.heartbeat(caps, in_flight, pairings=pairings)
+        except TypeError:
+            log.debug(
+                "relay client pre-T-113 heartbeat signature — pairing "
+                "mirror dropped (%d request(s) stayed pending)", len(pairings),
+            )
+            return self.client.heartbeat(caps, in_flight)
+
+    def _apply_pairing_decisions(self, hb: Any) -> None:
+        """Consume ``pairing_decisions`` from the heartbeat response (T-113).
+
+        Approved decisions pin the offered keys (fingerprint-checked, inside
+        the :class:`~federation.pairing.PairingManager`); newly attached
+        identities rebuild the recipient crypto caches so the next forward
+        is sealed with the pinned key.
+        """
+        if self.pairing is None or not isinstance(hb, dict):
+            return
+        decisions = hb.get(RESPONSE_FIELD)
+        if not decisions:
+            return
+        try:
+            attached = self.pairing.apply_decisions(decisions)
+        except Exception as exc:  # noqa: BLE001 — a bad response must not kill the loop
+            log.warning("pairing_decisions processing failed: %s", exc)
+            return
+        if attached:
+            log.info(
+                "PAIRING_ATTACHED clusters=%s — rebuilding recipient crypto "
+                "caches", attached,
+            )
+            self._invalidate_crypto_caches(attached)
+
+    def _invalidate_crypto_caches(self, cluster_ids: list[str]) -> None:
+        """Drop cached cryptos + transports for newly pinned identities.
+
+        ``_get_transport`` builds the per-route cryptos once per transport —
+        after a pin the transport wrapper is rebuilt so the pinned key is
+        used instead of the legacy (manual `age_recipient`) key.
+        """
+        affected = {c for c in cluster_ids if c}
+        if not affected:
+            return
+        for rid in affected:
+            self._cryptos.pop(rid, None)
+        affected_transports: set[str] = set()
+        for recipient in self.fed_config.recipients:
+            if recipient.id not in affected:
+                continue
+            for route in recipient.routes:
+                try:
+                    parsed = parse_route(route)
+                except RouteError:
+                    continue
+                affected_transports.add(parsed.transport)
+        for name, tp in list(self._transports.items()):
+            if name in affected_transports:
+                self._transports.pop(name)
+                try:
+                    tp.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _in_flight_map(self) -> dict[str, int]:
         """Build the ``in_flight`` heartbeat map.
@@ -1295,7 +1436,59 @@ class FederationDaemon:
                 except Exception as exc:  # noqa: BLE001
                     log.error("sync cycle for transport %s failed: %s", name, exc)
             self._archive_terminal_all()
+            # T-113: offer handshakes to recipients without a pairing.
+            try:
+                self._pairing_cycle()
+            except Exception as exc:  # noqa: BLE001 — the gate must not kill the loop
+                log.error("pairing cycle failed: %s", exc)
             self._sleep(self.sync_interval)
+
+    def _pairing_cycle(self) -> int:
+        """Offer a handshake to every (recipient × route) without an offer.
+
+        T-113: the node initiates to its configured recipients — the hello
+        is the pairing request; no manual key copy anywhere. Each offer is
+        recorded (``direction="outbound"``) so it is offered **once** per
+        channel; the transport's own at-least-once retry covers delivery.
+        A route whose transport is not registered (manifest gate) or whose
+        outbox tree is missing is skipped. An operator denial of the
+        partner's inbound hello on the same channel also stops the offer —
+        the relationship was refused there, offering back would contradict
+        it. A second channel (a new route) opens its own offer.
+        """
+        if self.pairing is None:
+            return 0
+        sent = 0
+        for recipient in self.fed_config.recipients:
+            for route in recipient.routes:
+                manifest = self.registry.route_for(route)
+                if manifest is None:
+                    # Manifest gate: an unregistered transport is never
+                    # addressed (T-118).
+                    continue
+                _t_inbox, outbox = transport_dirs(manifest.name)[:2]
+                if not outbox.is_dir():
+                    log.error(
+                        "transport %r is registered but its outbox directory "
+                        "is missing — re-register the transport to recreate it",
+                        manifest.name,
+                    )
+                    continue
+                status = self.pairing.offer_status(manifest.name, recipient.id)
+                if status != "open":
+                    continue
+                envelope = self.pairing.hello_envelope(route)
+                dest = self._outbox_path(outbox, envelope["message_id"])
+                atomic_write_json(dest, envelope)
+                self.pairing.record_offer(manifest.name, recipient.id, route)
+                log.info(
+                    "HELLO_OFFERED cluster=%s route=%s message_id=%s — "
+                    "pairing request will be mirrored on the next heartbeat",
+                    recipient.id, route, envelope["message_id"],
+                )
+                sent += 1
+        return sent
+
 
     def _inbox_loop(self) -> None:
         """Thread 4: drain the ``_self`` inbox + every transport's inbox.
@@ -1511,6 +1704,28 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    # T-113: the pairing gate — one identity key per node (auto-generated in
+    # node.yaml), one node-level state.db for the pairing store.
+    from federation.pairing import (
+        PairingManager,
+        load_or_create_identity_key,
+        make_recipient_crypto_factory,
+    )
+    from federation.paths import node_state_db_path
+
+    try:
+        identity_sk = load_or_create_identity_key(args.config)
+        pairing_store = MetadataIndex(node_state_db_path())
+        pairing = PairingManager(
+            cluster_id=fed_config.node_name,
+            identity_sk=identity_sk,
+            index=pairing_store,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"federation-daemon: failed to initialise the pairing gate: {exc}",
+              file=sys.stderr)
+        return 1
+
     forward_caps = _default_forward_caps(fed_config)
     daemon = FederationDaemon(
         client,
@@ -1518,6 +1733,12 @@ def main(argv: list[str] | None = None) -> int:
         fed_config=fed_config,
         forward_caps=forward_caps,
         transport_factory=_build_transport_factory(cfg),
+        pairing=pairing,
+        # T-113: the handshake provides the recipient key (pinned after the
+        # relay's approval); the manual ``age_recipient`` stays the fallback.
+        crypto_factory=make_recipient_crypto_factory(
+            local_sk=identity_sk, pairing=pairing
+        ),
     )
     daemon.run()
     return 0
