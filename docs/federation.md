@@ -23,7 +23,7 @@
 | Route addressing (`<transport>~<recipient>`) + recipients model | implemented (T-109/T-118; legacy `peers:` dual-read with warning) |
 | Transport self-registration + manifest `max_task_bytes` gate | implemented (T-109; gate before routing, oversize terminal — T-118) |
 | Durable reply correlation (survives restart) | implemented (T-110) |
-| Pairing handshake (hello → dashboard approve → key pinning) | specified 2026-12-12 — hello per transport × partner (cluster id + fingerprint), approve in the relay dashboard; open (T-113) |
+| Pairing handshake (hello → dashboard approve → key pinning) | **implemented (T-113)** — hello per transport × partner (cluster id + fingerprint), approve in the relay dashboard via the heartbeat (`pairings` request field → `pairing_decisions` response field), keys pinned fingerprint-checked **only after approval**; second channel with the same fingerprint = attach (same identity, no second budget), foreign fingerprint = spoof alarm (reject + log, no pin). Store: `pairings` table in the node-level `~/.relay/federation/state.db`. The **encrypted capability-exchange heartbeat** on top of a completed pairing is still open (T-114) |
 | Capability namespacing | form fixed 2026-12-12 (`federation:<cluster-id>:<capability>`); not implemented (T-117) |
 | Enforcement of E2EE across all peers | open — a listener without crypto config still accepts plaintext envelopes (both modes coexist, see `federation/listener.py`) |
 
@@ -71,16 +71,22 @@ builder does not send them:
 | `claimable` | a local routing hint |
 | `config` | arbitrary worker-part configuration; may contain local paths and secrets |
 
-**What a federation node adds on top** (planned, not implemented — the
-grant model is described in the concept page):
+**What a federation node adds on top** (T-113 shipped the pairing side,
+2026-12-13; the grant rows stay planned — T-114/T-116/T-240):
 
 | Field | Source | Purpose |
 |---|---|---|
 | `recipients[]` / routes | `federation.recipients` in node.yaml (T-118 migration) | which recipients the node can address, over which transport |
 | exposed capabilities | `offer[].fed: true` | which of the node's own capabilities may leave via federation |
 | open subscription requests | received over the fed channel | which remote capabilities the node wants to import |
-| pairing state | hello per transport × partner (cluster id + fingerprint) | pending/approved pairing requests surfaced for dashboard approval (concept step 1) |
+| **`pairings[]` (request)** | the pairing gate (T-113): `federation.pairing` mirror | pending pairing requests — one per Hello (Transport × Partner) — as `{transport, cluster_id, fingerprint, route, state, requested_at}`; **never key material** (the relay does not hold or exchange keys) |
+| **`pairing_decisions[]` (response)** | the relay operator's decision (server rows T-242/T-244) | `{cluster_id, fingerprint, decision: approved\|denied, transport?}` echoed per pending mirror entry; on `approved` the node pins the offered key (fingerprint-checked) and completes the handshake |
 | `fed_grants[]` (response) | server | which capabilities are released, for whom, with which limits |
+
+The pairing mirror rides the heartbeat as an optional `pairings` kwarg;
+a relay client with the pre-T-113 `heartbeat(caps, in_flight)` signature
+still works (the mirror is dropped and retried next cycle — pending
+requests stay pending until a `pairing_decisions` response arrives).
 
 **Prerequisite:** namespacing of imported capabilities
 (`federation:<cluster-id>:<capability>`, form fixed 2026-12-12) is specified
