@@ -12,15 +12,38 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from federation.config import NodeConfig, Peer
+from federation.config import NodeConfig, Recipient, load_node_config_from_dict
 from federation.listener import create_listener_app
+
+
+def _listener_config(**overrides) -> NodeConfig:
+    """T-118: the listener's token set comes from ``listener_token`` (and
+    legacy peer tokens under dual-read) — recipients carry no listener auth."""
+    recipients: list[Recipient] | None = None
+    offer: list[dict] | None = None
+    if "recipients" in overrides:
+        recipients = overrides.pop("recipients")
+    if "offer" in overrides:
+        offer = overrides.pop("offer")
+    if recipients is None:
+        recipients = [
+            Recipient(
+                id="fed-b",
+                age_recipient="",
+                routes=("http~https://fed-b:8791",),
+            )
+        ]
+    return NodeConfig(
+        node_name="fed-a",
+        recipients=recipients,
+        listener_token="fed_t_secret",
+        offer=offer or [],
+    )
 
 
 @pytest.fixture
 def config() -> NodeConfig:
-    return NodeConfig(
-        node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://fed-b:8791", token="fed_t_secret")],
+    return _listener_config(
         offer=[{"capability": "image.gen", "name": "image.gen@fed-a"}],
     )
 
@@ -66,15 +89,22 @@ def test_discover_rejects_missing_token(client):
     assert client.get("/fed/v1/discover").status_code == 401
 
 
-def test_listener_token_override_accepted(tmp_path):
-    cfg = NodeConfig(
-        node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://x", token="fed_t_peer")],
-        listener_token="fed_t_shared",
+def test_dual_read_legacy_peer_tokens_accepted(tmp_path):
+    """T-118: a migrated old ``peers`` pairing keeps its listener auth."""
+    cfg = load_node_config_from_dict(
+        {
+            "node_name": "fed-a",
+            "federation": {
+                "peers": [
+                    {"id": "fed-b", "endpoint": "https://x", "token": "fed_t_peer"}
+                ],
+                "listener_token": "fed_t_shared",
+            },
+        }
     )
     app = create_listener_app(cfg, inbox_dir=tmp_path / "inbox")
     c = TestClient(app)
-    # both the peer token and the override must work
+    # both the legacy peer token and the override must work
     assert c.get("/fed/v1/discover", headers=auth_headers("fed_t_peer")).status_code == 200
     assert c.get("/fed/v1/discover", headers=auth_headers("fed_t_shared")).status_code == 200
     assert c.get("/fed/v1/discover", headers=auth_headers("fed_t_other")).status_code == 401
@@ -172,7 +202,7 @@ def test_inbox_rejects_duplicate_with_409_and_inline_rejected_ack(client, tmp_pa
 def test_inbox_decrypts_ciphertext_envelope_when_crypto_configured(tmp_path):
     from federation.crypto import Crypto, generate_keypair
     from federation.envelope import build_plaintext_envelope, seal
-    from federation.config import NodeConfig, Peer
+    from federation.config import NodeConfig, Recipient
 
     a_pk, a_sk = generate_keypair()  # sender (fed-b)
     b_pk, b_sk = generate_keypair()  # receiver (fed-a, this listener)
@@ -183,7 +213,14 @@ def test_inbox_decrypts_ciphertext_envelope_when_crypto_configured(tmp_path):
 
     cfg = NodeConfig(
         node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://fed-b:8791", token="fed_t_secret")],
+        recipients=[
+            Recipient(
+                id="fed-b",
+                age_recipient="",
+                routes=("http~https://fed-b:8791",),
+            )
+        ],
+        listener_token="fed_t_secret",
         offer=[{"capability": "image.gen", "name": "image.gen@fed-a"}],
     )
     app = create_listener_app(
@@ -224,7 +261,10 @@ def test_inbox_rejects_tampered_ciphertext_with_400(tmp_path):
 
     cfg = NodeConfig(
         node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://x", token="fed_t_secret")],
+        recipients=[
+            Recipient(id="fed-b", age_recipient="", routes=("http~https://x",))
+        ],
+        listener_token="fed_t_secret",
     )
     app = create_listener_app(cfg, inbox_dir=tmp_path / "inbox", crypto=receiver_crypto)
     c = TestClient(app)
@@ -256,10 +296,7 @@ def test_discover_returns_offer(client):
 
 
 def test_discover_empty_when_no_offer(tmp_path):
-    cfg = NodeConfig(
-        node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://x", token="fed_t_secret")],
-    )
+    cfg = _listener_config()
     app = create_listener_app(cfg, inbox_dir=tmp_path / "inbox")
     c = TestClient(app)
     r = c.get("/fed/v1/discover", headers=auth_headers())
@@ -347,10 +384,7 @@ def test_rotate_inbox_sheds_oldest_beyond_cap(tmp_path):
 def test_inbox_post_rotates_over_cap(tmp_path):
     """POST beyond the cap: the freshly accepted message survives."""
     inbox = tmp_path / "inbox"
-    cfg = NodeConfig(
-        node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://b", token="fed_t_secret")],
-    )
+    cfg = _listener_config()
     app = create_listener_app(cfg, inbox_dir=inbox, inbox_max_files=2)
     tc = TestClient(app)
     for i in range(2):

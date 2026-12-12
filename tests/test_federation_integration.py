@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from federation import paths as fed_paths
-from federation.config import NodeConfig, Peer
+from federation.config import NodeConfig, Recipient
 from federation.federation_node import FederationDaemon
 from federation.listener import create_listener_app
 
@@ -79,13 +79,14 @@ def isolated_fs(tmp_path, monkeypatch) -> Path:
 
 @pytest.fixture
 def node_b_on_a(isolated_fs: Path) -> NodeConfig:
-    """Node B's config: B's only peer is node A (B's single HTTP sender).
+    """Node B's config: B addresses node A as a recipient (single HTTP sender).
 
     The listener under test is the one node B would run; node A delivers
-    forwards and replies through it with A's bearer token.
+    forwards and replies through it with A's bearer token. T-118: the
+    listener token is ``listener_token``; the recipient carries the route.
     """
-    A = Peer(id="fed-a", endpoint="https://fed-a:8791", token="tok-a")
-    return NodeConfig(node_name="fed-b", peers=[A])
+    A = Recipient(id="fed-a", age_recipient="", routes=("http~https://fed-a:8791",))
+    return NodeConfig(node_name="fed-b", recipients=[A], listener_token="tok-a")
 
 
 @pytest.fixture

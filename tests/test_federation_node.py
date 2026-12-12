@@ -1,15 +1,21 @@
-"""Tests for the Federation Daemon (T-096).
+"""Tests for the Federation Daemon (T-096, address model T-118).
 
-Exercises the pure logic (claim→outbox forward, inbox→submit, reply→complete,
-sync cycle, replay dedupe) with a fake ``RelayClient`` and a fake transport —
-no real network, no threads for the logic tests. A separate smoke test
-starts the threaded daemon and verifies clean startup/shutdown.
+Exercises the pure logic (claim→transport-outbox forward, inbox→submit,
+reply→complete, sync cycle, replay dedupe) with a fake ``RelayClient`` and a
+fake transport — no real network, no threads for the logic tests. A separate
+smoke test starts the threaded daemon and verifies clean startup/shutdown.
+
+T-118: the daemon knows **recipients** (``federation.recipients``: id,
+age key, routes ``<transport>~<recipient>``) and the transport **registry**
+(``registry/<name>.yaml``). Routing resolves recipient → route; a transport
+without a manifest entry is never addressed; ``max_task_bytes`` is checked
+against the manifest before the task is routed (overrun = terminal, no
+retry). Per-transport dirs only exist for registered transports.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
@@ -17,7 +23,7 @@ from typing import Any
 import pytest
 
 from federation import paths as fed_paths
-from federation.config import NodeConfig, Peer
+from federation.config import NodeConfig, Recipient
 from federation.errors import TaskTooLargeForRoute
 from federation.federation_node import FederationDaemon, build_parser, main
 from federation.manifest import TransportManifest
@@ -135,15 +141,19 @@ def isolated_fs(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def peer() -> Peer:
-    return Peer(id="fed-b", endpoint="https://fed-b:8791", token="fed_t_secret")
+def recipient() -> Recipient:
+    return Recipient(
+        id="fed-b",
+        age_recipient="",
+        routes=("http~https://fed-b:8791",),
+    )
 
 
 @pytest.fixture
-def fed_config(peer: Peer) -> NodeConfig:
+def fed_config(recipient: Recipient) -> NodeConfig:
     return NodeConfig(
         node_name="fed-a",
-        peers=[peer],
+        recipients=[recipient],
         offer=[{"capability": "image.gen", "name": "image.gen"}],
     )
 
@@ -151,6 +161,20 @@ def fed_config(peer: Peer) -> NodeConfig:
 @pytest.fixture
 def fake_client() -> FakeRelayClient:
     return FakeRelayClient()
+
+
+def register(isolated_fs: Path, name: str, **manifest_kw) -> None:
+    """Drop ``registry/<name>.yaml`` into the federation root (presence = reg)."""
+    reg = isolated_fs / "federation" / "registry"
+    reg.mkdir(parents=True, exist_ok=True)
+    (reg / f"{name}.yaml").write_text(
+        yaml_dump({"name": name, **manifest_kw})
+    )
+
+
+def yaml_dump(data: dict[str, Any]) -> str:
+    import yaml as _yaml
+    return _yaml.safe_dump(data, sort_keys=False)
 
 
 def make_daemon(
@@ -172,13 +196,29 @@ def make_daemon(
     )
 
 
+def make_routed_daemon(
+    client: FakeRelayClient,
+    fed_config: NodeConfig,
+    isolated_fs: Path,
+    transport: FakeTransport | None = None,
+    **kw: Any,
+) -> FederationDaemon:
+    if transport is not None:
+        kw["transport_factory"] = lambda manifest: transport
+    d = make_daemon(client, fed_config, isolated_fs, **kw)
+    d.registry.reconcile()
+    return d
+
+
 # --------------------------------------------------------------------- #
-# claim → outbox forward
+# claim → transport outbox forward
 # --------------------------------------------------------------------- #
 
-def test_claim_and_forward_writes_envelope_to_outbox(
+def test_claim_and_forward_writes_envelope_to_transport_outbox(
     fake_client, fed_config, isolated_fs
 ):
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
     fake_client._claims = [
         {
             "stage_id": "st-1",
@@ -187,11 +227,10 @@ def test_claim_and_forward_writes_envelope_to_outbox(
             "payload": {"prompt": "draw a cat"},
         }
     ]
-    d = make_daemon(fake_client, fed_config, isolated_fs)
     d._claim_and_forward("image.gen")
 
     assert fake_client.claim_calls == ["image.gen"]
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     files = list(outbox.iterdir())
     assert len(files) == 1
     env = json.loads(files[0].read_text())
@@ -201,10 +240,12 @@ def test_claim_and_forward_writes_envelope_to_outbox(
     assert env["message_id"]  # uuid present
     assert env["remote_task_id"] == "st-1"
     assert env["payload"] == {"prompt": "draw a cat"}
+    # the route is the recipient's http~ route
+    assert env["route"] == "http~https://fed-b:8791"
     # provenance carried
     assert env["_origin"]["stage_id"] == "st-1"
     assert env["_origin"]["task_id"] == "tk-1"
-    # correlation recorded + in-flight incremented
+    # correlation recorded (recipient-scoped) + in-flight incremented
     assert d._forwarded_stages == {"fed-b": {"st-1": "tk-1"}}
     assert d._in_flight == {"federation": 1}
     assert d.tasks_forwarded == 1
@@ -228,10 +269,10 @@ def test_claim_exception_does_not_crash(fake_client, fed_config, isolated_fs):
     assert d.tasks_forwarded == 0
 
 
-def test_no_peers_unroutable_stage_left_not_forwarded(
+def test_no_recipients_unroutable_stage_left_not_forwarded(
     fake_client, isolated_fs
 ):
-    cfg = NodeConfig(node_name="fed-a", peers=[])
+    cfg = NodeConfig(node_name="fed-a", recipients=[])
     d = make_daemon(fake_client, cfg, isolated_fs)
     fake_client._claims = [{"stage_id": "s", "task_id": "t", "capability": "c", "payload": {}}]
     d._claim_and_forward("c")
@@ -239,17 +280,14 @@ def test_no_peers_unroutable_stage_left_not_forwarded(
     assert d._in_flight == {}
 
 
-def test_explicit_remote_in_payload_routes_to_named_peer(
+def test_explicit_remote_in_payload_routes_to_named_recipient(
     fake_client, isolated_fs
 ):
-    cfg = NodeConfig(
-        node_name="fed-a",
-        peers=[
-            Peer(id="fed-b", endpoint="https://b", token="t_b"),
-            Peer(id="fed-c", endpoint="https://c", token="t_c"),
-        ],
-    )
-    d = make_daemon(fake_client, cfg, isolated_fs)
+    recv_b = Recipient(id="fed-b", routes=("http~https://b",))
+    recv_c = Recipient(id="fed-c", routes=("http~https://c",))
+    cfg = NodeConfig(node_name="fed-a", recipients=[recv_b, recv_c])
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, cfg, isolated_fs, FakeTransport())
     fake_client._claims = [
         {
             "stage_id": "s1", "task_id": "t1", "capability": "image.gen",
@@ -257,17 +295,18 @@ def test_explicit_remote_in_payload_routes_to_named_peer(
         }
     ]
     d._claim_and_forward("image.gen")
-    outbox_c = isolated_fs / "federation" / "fed-c" / "outbox"
-    outbox_b = isolated_fs / "federation" / "fed-b" / "outbox"
-    assert list(outbox_c.iterdir())
-    # nothing routed to fed-b: its outbox was never created (or is empty)
-    assert not outbox_b.exists() or not list(outbox_b.iterdir())
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    envs = [json.loads(f.read_text()) for f in outbox.iterdir()]
+    assert len(envs) == 1
+    assert envs[0]["route"] == "http~https://c"
+    assert d._forwarded_stages == {"fed-c": {"s1": "t1"}}
 
 
 def test_unknown_remote_in_payload_is_not_forwarded(
     fake_client, fed_config, isolated_fs
 ):
-    d = make_daemon(fake_client, fed_config, isolated_fs)
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
     fake_client._claims = [
         {"stage_id": "s", "task_id": "t", "capability": "c", "payload": {"remote": "ghost"}}
     ]
@@ -275,17 +314,18 @@ def test_unknown_remote_in_payload_is_not_forwarded(
     assert d.tasks_forwarded == 0
 
 
-def test_multiple_peers_without_explicit_remote_is_unroutable(
+def test_multiple_recipients_without_explicit_remote_is_unroutable(
     fake_client, isolated_fs
 ):
     cfg = NodeConfig(
         node_name="fed-a",
-        peers=[
-            Peer(id="fed-b", endpoint="https://b", token="t_b"),
-            Peer(id="fed-c", endpoint="https://c", token="t_c"),
+        recipients=[
+            Recipient(id="fed-b", routes=("http~https://b",)),
+            Recipient(id="fed-c", routes=("http~https://c",)),
         ],
     )
-    d = make_daemon(fake_client, cfg, isolated_fs)
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, cfg, isolated_fs, FakeTransport())
     fake_client._claims = [
         {"stage_id": "s", "task_id": "t", "capability": "c", "payload": {}}
     ]
@@ -293,12 +333,252 @@ def test_multiple_peers_without_explicit_remote_is_unroutable(
     assert d.tasks_forwarded == 0
 
 
+def test_single_recipient_without_explicit_remote_is_addressed(
+    fake_client, fed_config, isolated_fs
+):
+    """No ``remote`` in the payload + exactly one recipient → that recipient."""
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
+    fake_client._claims = [
+        {"stage_id": "s", "task_id": "t", "capability": "c", "payload": {"x": 1}}
+    ]
+    d._claim_and_forward("c")
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    envs = [json.loads(f.read_text()) for f in outbox.iterdir()]
+    assert len(envs) == 1
+    assert envs[0]["route"] == "http~https://fed-b:8791"
+
+
+# --------------------------------------------------------------------- #
+# manifest gate: routing consults the registry
+# --------------------------------------------------------------------- #
+
+def test_transport_without_manifest_entry_is_not_addressed(
+    fake_client, fed_config, isolated_fs, caplog
+):
+    """The recipient's route names the ``http`` transport; nothing registered."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d.registry.reconcile()  # empty registry
+    fake_client._claims = [
+        {"stage_id": "s", "task_id": "t", "capability": "c", "payload": {}}
+    ]
+    with caplog.at_level("WARNING"):
+        d._claim_and_forward("c")
+    assert d.tasks_forwarded == 0
+    assert d._in_flight == {}
+    # the per-transport dirs appear only on registration — the gate-failed
+    # stage must not have created them
+    assert not (isolated_fs / "federation" / "outbox" / "http").exists()
+    assert not (isolated_fs / "federation" / "inbox" / "http").exists()
+    # the stage was left claimed (not re-queued, not retried)
+    assert any("not registered" in rec.message for rec in caplog.records)
+
+
+def test_manifest_removed_deregisters_and_unaddressed(
+    fake_client, fed_config, isolated_fs, caplog
+):
+    """Presence of the manifest file *is* the registration (and its absence)."""
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
+    assert "http" in d.registry.transports
+    # operator removes the manifest → reconcile unregisters the transport
+    (isolated_fs / "federation" / "registry" / "http.yaml").unlink()
+    d.registry.reconcile()
+    assert "http" not in d.registry.transports
+    fake_client._claims = [
+        {"stage_id": "s", "task_id": "t", "capability": "c", "payload": {}}
+    ]
+    d._claim_and_forward("c")
+    assert d.tasks_forwarded == 0
+
+
+def test_explicit_route_requires_registered_transport(
+    fake_client, fed_config, isolated_fs
+):
+    """Payload route ``email~peter@…``: routed when ``email`` is registered."""
+    recv = Recipient(
+        id="peter", age_recipient="age1p", routes=("email~peter@example.org",),
+    )
+    cfg = NodeConfig(node_name="fed-a", recipients=[recv])
+    d = make_daemon(fake_client, cfg, isolated_fs, transport_factory=lambda m: FakeTransport())
+    fake_client._claims = [
+        {
+            "stage_id": "stage_01", "task_id": "task_42", "capability": "image.gen",
+            "payload": {"remote": "peter", "route": "email~peter@example.org"},
+        }
+    ]
+    # email NOT registered yet → gate fails
+    d._claim_and_forward("image.gen")
+    assert d.tasks_forwarded == 0
+
+    register(isolated_fs, "email", max_task_bytes=10485760)
+    d.registry.reconcile()
+    fake_client._claims = [
+        {
+            "stage_id": "stage_02", "task_id": "task_43", "capability": "image.gen",
+            "payload": {"remote": "peter", "route": "email~peter@example.org"},
+        }
+    ]
+    d._claim_and_forward("image.gen")
+    outbox = isolated_fs / "federation" / "outbox" / "email"
+    envs = [json.loads(f.read_text()) for f in outbox.iterdir()]
+    assert len(envs) == 1
+    assert envs[0]["route"] == "email~peter@example.org"
+
+
+def test_recipient_route_chooses_only_registered_transport(
+    fake_client, isolated_fs
+):
+    """A recipient reachable over two transports uses the registered one.
+
+    Routing selects among the recipient's routes by the manifest: the
+    unregistered transport is not addressed, the registered one is.
+    """
+    recv = Recipient(
+        id="peter",
+        age_recipient="age1p",
+        routes=("email~peter@example.org", "imsg~peter@icloud.com"),
+    )
+    cfg = NodeConfig(node_name="fed-a", recipients=[recv])
+    register(isolated_fs, "email")
+    d = make_daemon(fake_client, cfg, isolated_fs, transport_factory=lambda m: FakeTransport())
+    d.registry.reconcile()
+    fake_client._claims = [
+        {"stage_id": "s", "task_id": "t", "capability": "c", "payload": {}}
+    ]
+    d._claim_and_forward("c")
+    assert (isolated_fs / "federation" / "outbox" / "email").exists()
+    assert not (isolated_fs / "federation" / "outbox" / "imsg").exists()
+    outbox = isolated_fs / "federation" / "outbox" / "email"
+    envs = [json.loads(f.read_text()) for f in outbox.iterdir()]
+    assert envs[0]["route"] == "email~peter@example.org"
+
+
+# --------------------------------------------------------------------- #
+# max_task_bytes: checked BEFORE routing; terminal on overrun
+# --------------------------------------------------------------------- #
+
+def _email_stage(blob_size: int, *, remote: str = "peter") -> dict[str, Any]:
+    return {
+        "stage_id": "stage_01",
+        "task_id": "task_42",
+        "capability": "image.gen",
+        "payload": {
+            "remote": remote,
+            "route": "email~peter@example.org",
+            "blob": "x" * blob_size,
+        },
+    }
+
+
+def _email_only_config() -> NodeConfig:
+    return NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(id="peter", age_recipient="age1p", routes=("email~peter@example.org",))
+        ],
+    )
+
+
+def test_oversized_task_is_rejected_before_forwarding(
+    fake_client, isolated_fs
+):
+    """A task larger than the transport's declared limit never reaches the outbox."""
+    d = make_daemon(fake_client, _email_only_config(), isolated_fs)
+    recv = None
+    register(isolated_fs, "email", max_task_bytes=1024)
+    d.registry.reconcile()
+    recv = d.fed_config.recipients[0]
+    stage = _email_stage(5000)
+    with pytest.raises(TaskTooLargeForRoute):
+        d._write_forward_file(recv, "email~peter@example.org", stage)
+    outbox = isolated_fs / "federation" / "outbox" / "email"
+    assert not list(outbox.rglob("*.json"))
+
+
+def test_oversized_task_overrun_is_terminal_not_retried(
+    fake_client, isolated_fs, caplog
+):
+    """Acceptance 2: overrun → terminal; no retry/requeue path in the log."""
+    d = make_daemon(fake_client, _email_only_config(), isolated_fs)
+    register(isolated_fs, "email", max_task_bytes=1024)
+    d.registry.reconcile()
+    fake_client._claims = [_email_stage(5000)]
+    with caplog.at_level("DEBUG"):
+        d._claim_and_forward("image.gen")
+    assert d.tasks_forwarded == 0
+    outbox = isolated_fs / "federation" / "outbox" / "email"
+    assert not list(outbox.rglob("*.json"))
+    # terminal: dropped, never re-queued — the retry wording must not appear
+    assert not any("will retry" in rec.message for rec in caplog.records)
+    assert any("terminal" in rec.message for rec in caplog.records)
+
+
+def test_task_within_limit_is_forwarded(fake_client, isolated_fs):
+    d = make_daemon(fake_client, _email_only_config(), isolated_fs,
+                    transport_factory=lambda m: FakeTransport())
+    register(isolated_fs, "email", max_task_bytes=1024 * 1024)
+    d.registry.reconcile()
+    fake_client._claims = [_email_stage(100)]
+    d._claim_and_forward("image.gen")
+    outbox = isolated_fs / "federation" / "outbox" / "email"
+    assert len(list(outbox.iterdir())) == 1
+    assert d.tasks_forwarded == 1
+
+
+def test_registered_transport_without_limit_imposes_no_size_check(
+    fake_client, isolated_fs
+):
+    """No ``max_task_bytes`` in the manifest → no ceiling (back-compat)."""
+    d = make_daemon(fake_client, _email_only_config(), isolated_fs,
+                    transport_factory=lambda m: FakeTransport())
+    register(isolated_fs, "email")
+    d.registry.reconcile()
+    fake_client._claims = [_email_stage(250_000)]
+    d._claim_and_forward("image.gen")
+    assert d.tasks_forwarded == 1
+
+
+def test_manifest_ceiling_applies_not_the_crypto_ceiling(
+    fake_client, isolated_fs
+):
+    """Acceptance 2: the payload ceiling is manifest-related, not crypto's.
+
+    The crypto layer carries a 16-MiB guard (a receiver-side DoS limit);
+    the routing decision must not inherit it: a manifest that allows
+    24 MiB routes a 17-MiB payload.
+    """
+    from federation.crypto import MAX_CIPHERTEXT_BYTES
+
+    assert MAX_CIPHERTEXT_BYTES < 20 * 1024 * 1024
+    cfg = NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(id="big", age_recipient="age1x", routes=("scsi~big-relay",))
+        ],
+    )
+    d = make_daemon(fake_client, cfg, isolated_fs,
+                    transport_factory=lambda m: FakeTransport())
+    register(isolated_fs, "scsi", max_task_bytes=24 * 1024 * 1024)
+    d.registry.reconcile()
+    fake_client._claims = [
+        {
+            "stage_id": "s", "task_id": "t", "capability": "c",
+            "payload": {"blob": "x" * (17 * 1024 * 1024)},
+        }
+    ]
+    d._claim_and_forward("c")
+    assert d.tasks_forwarded == 1
+    outbox = isolated_fs / "federation" / "outbox" / "scsi"
+    assert len(list(outbox.iterdir())) == 1
+
+
 # --------------------------------------------------------------------- #
 # inbox → submit (forward message)
 # --------------------------------------------------------------------- #
 
-def _write_inbox(peer_id: str, fs: Path, env: dict[str, Any]) -> Path:
-    inbox = fs / "federation" / peer_id / "inbox"
+def _write_transport_inbox(transport: str, fs: Path, env: dict[str, Any]) -> Path:
+    inbox = fs / "federation" / "inbox" / transport
     inbox.mkdir(parents=True, exist_ok=True)
     f = inbox / f"{env['message_id']}.json"
     f.write_text(json.dumps(env))
@@ -317,8 +597,8 @@ def test_process_inbox_forward_submits_local_task(
         "remote_task_id": "remote-st-9",
         "payload": {"prompt": "hi"},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    action = d._process_inbox_file(fed_config.peers[0], f)
+    f = _write_transport_inbox("http", isolated_fs, env)
+    action = d._process_inbox_file("fed-b", f)
 
     assert action == "submitted"
     assert len(fake_client.submit_calls) == 1
@@ -349,8 +629,8 @@ def test_process_inbox_reply_completes_originating_stage(
         "remote_task_id": "st-7",
         "payload": {"output": "data-url"},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    action = d._process_inbox_file(fed_config.peers[0], f)
+    f = _write_transport_inbox("http", isolated_fs, env)
+    action = d._process_inbox_file("fed-b", f)
 
     assert action == "completed"
     assert fake_client.complete_calls == [("task-7", "st-7", {"output": "data-url"})]
@@ -369,8 +649,8 @@ def test_process_inbox_reply_without_remote_task_id_skipped(
         "message_id": "m-reply-2", "type": "result", "direction": "reply",
         "capability": "image.gen", "remote_task_id": "", "payload": {},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    assert d._process_inbox_file(fed_config.peers[0], f) == "skipped"
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file("fed-b", f) == "skipped"
     assert fake_client.complete_calls == []
     assert not f.exists()  # still removed
 
@@ -383,8 +663,8 @@ def test_process_inbox_reply_unknown_correlation_skipped(
         "message_id": "m-reply-3", "type": "result", "direction": "reply",
         "capability": "image.gen", "remote_task_id": "unknown-st", "payload": {},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    assert d._process_inbox_file(fed_config.peers[0], f) == "skipped"
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file("fed-b", f) == "skipped"
     assert fake_client.complete_calls == []
 
 
@@ -399,8 +679,8 @@ def test_process_inbox_submit_failure_does_not_remove_and_keeps_skipped(
         "message_id": "m-fwd-fail", "type": "task", "direction": "forward",
         "capability": "image.gen", "remote_task_id": "r", "payload": {},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    action = d._process_inbox_file(fed_config.peers[0], f)
+    f = _write_transport_inbox("http", isolated_fs, env)
+    action = d._process_inbox_file("fed-b", f)
     # action reported as skipped; current T-096 still removes the file
     # (lifecycle/retry is T-102) — but it must not have submitted.
     assert action == "skipped"
@@ -421,8 +701,8 @@ def test_process_inbox_reply_complete_failure_keeps_correlation(
         "message_id": "m-reply-fail", "type": "result", "direction": "reply",
         "capability": "image.gen", "remote_task_id": "st-9", "payload": {"o": 1},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    action = d._process_inbox_file(fed_config.peers[0], f)
+    f = _write_transport_inbox("http", isolated_fs, env)
+    action = d._process_inbox_file("fed-b", f)
     assert action == "skipped"
     # correlation restored so a later retry can complete
     assert d._forwarded_stages == {"fed-b": {"st-9": "task-9"}}
@@ -431,55 +711,76 @@ def test_process_inbox_reply_complete_failure_keeps_correlation(
 
 
 # --------------------------------------------------------------------- #
-# F-02: peer-scoped reply correlation
+# F-02: recipient-scoped reply correlation
 # --------------------------------------------------------------------- #
 
 
-def test_process_inbox_reply_cross_peer_does_not_complete(
+def test_process_inbox_reply_cross_recipient_does_not_complete(
     fake_client, isolated_fs
 ):
-    """A reply from peer B must not complete a stage forwarded to peer C.
+    """A reply from recipient B must not complete a stage forwarded to C.
 
-    F-02: the correlation map is scoped by peer; the reply's scope is the
-    inbox it arrived in. Peer B naming C's stage id must not consume C's
-    correlation (and must not decrement the in-flight counter either).
+    F-02: the correlation map is scoped; the reply's scope is its
+    ``_origin.peer`` provenance (a transport inbox is a shared channel —
+    the sender attribution travels in the envelope). B naming C's stage id
+    must not consume C's correlation (nor decrement in-flight).
     """
     cfg = NodeConfig(
         node_name="fed-a",
-        peers=[
-            Peer(id="fed-b", endpoint="https://fed-b:8791", token="tok-b"),
-            Peer(id="fed-c", endpoint="https://fed-c:8791", token="tok-c"),
+        recipients=[
+            Recipient(id="fed-b", routes=("http~https://b",)),
+            Recipient(id="fed-c", routes=("http~https://c",)),
         ],
     )
     d = make_daemon(fake_client, cfg, isolated_fs)
-    peer_b, peer_c = cfg.peers
     # A stage was genuinely forwarded to C.
     d._forwarded_stages["fed-c"] = {"st-42": "task-42"}
     d._in_flight["federation"] = 1
-    # B replays C's stage id (it saw a forward envelope pass through its
-    # listener) — delivered in B's inbox.
+    # B replays C's stage id — delivered in the shared transport inbox,
+    # claiming B as its origin.
     forged = {
         "message_id": "m-forged", "type": "result", "direction": "reply",
         "capability": "image.gen", "remote_task_id": "st-42",
         "payload": {"out": "injected"},
+        "_origin": {"peer": "fed-b"},
     }
-    f = _write_inbox(peer_b.id, isolated_fs, forged)
-    action = d._process_inbox_file(peer_b, f)
+    f = _write_transport_inbox("http", isolated_fs, forged)
+    action = d._process_inbox_file("fed-b", f)
     assert action == "skipped"
     assert fake_client.complete_calls == []
     # C's correlation + in-flight slot survive untouched.
     assert d._forwarded_stages == {"fed-c": {"st-42": "task-42"}}
     assert d._in_flight["federation"] == 1
     assert d.stages_completed == 0
-    # The same reply delivered in C's scope DOES complete — the scope is
+    # The same reply with C's provenance DOES complete — the scope is
     # the difference, not the payload.
-    f2 = _write_inbox(peer_c.id, isolated_fs, {**forged, "message_id": "m-real"})
-    assert d._process_inbox_file(peer_c, f2) == "completed"
+    f2 = _write_transport_inbox(
+        "http", isolated_fs, {**forged, "message_id": "m-real", "_origin": {"peer": "fed-c"}}
+    )
+    assert d._process_inbox_file("fed-c", f2) == "completed"
     assert fake_client.complete_calls == [
         ("task-42", "st-42", {"out": "injected"})
     ]
     assert d._forwarded_stages == {}
     assert d._in_flight["federation"] == 0
+
+
+def test_transport_inbox_without_origin_does_not_consume_correlation(
+    fake_client, fed_config, isolated_fs
+):
+    """No sender attribution → no correlation consumed (shared inbox)."""
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._forwarded_stages["fed-b"] = {"st-14": "task-14"}
+    d._in_flight["federation"] = 1
+    env = {
+        "message_id": "m-no-origin-t", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "st-14", "payload": {},
+    }
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file(None, f) == "skipped"
+    assert fake_client.complete_calls == []
+    assert d._forwarded_stages == {"fed-b": {"st-14": "task-14"}}
+    assert d._in_flight["federation"] == 1
 
 
 def test_process_inbox_reply_uncorrelated_keeps_in_flight(
@@ -493,20 +794,47 @@ def test_process_inbox_reply_uncorrelated_keeps_in_flight(
         "capability": "image.gen", "remote_task_id": "never-forwarded",
         "payload": {},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    assert d._process_inbox_file(fed_config.peers[0], f) == "skipped"
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file("fed-b", f) == "skipped"
     assert d._in_flight["federation"] == 2
     assert fake_client.complete_calls == []
 
 
 def test_pending_replies_counts_across_scopes(fake_client, fed_config, isolated_fs):
-    """The status file's ``pending_replies`` sums over all peer scopes."""
+    """The status file's ``pending_replies`` sums over all recipient scopes."""
     d = make_daemon(fake_client, fed_config, isolated_fs)
     d._forwarded_stages["fed-b"] = {"st-1": "tk-1", "st-2": "tk-2"}
     d._forwarded_stages["fed-c"] = {"st-3": "tk-3"}
     d._write_status()
     st = json.loads((isolated_fs / "federation_status.json").read_text())
     assert st["pending_replies"] == 3
+
+
+def test_forward_routes_via_transport_tilde_recipient(
+    fake_client, isolated_fs
+):
+    """The stage payload names the route; the envelope carries it (T-109 D-05)."""
+    recv = Recipient(id="peter", age_recipient="age1p", routes=("email~peter@example.org",))
+    cfg = NodeConfig(node_name="fed-a", recipients=[recv])
+    d = make_daemon(fake_client, cfg, isolated_fs)
+    register(isolated_fs, "email")
+    d.registry.reconcile()
+    stage = {
+        "stage_id": "stage_01",
+        "task_id": "task_42",
+        "capability": "image.gen",
+        "payload": {
+            "remote": "peter",
+            "route": "email~peter@example.org",
+        },
+    }
+    mid = d._write_forward_file(d.fed_config.recipients[0], "email~peter@example.org", stage)
+    assert mid is not None
+    outbox = isolated_fs / "federation" / "outbox" / "email"
+    files = list(outbox.rglob("*.json"))
+    assert len(files) == 1
+    env = json.loads(files[0].read_text())
+    assert env["route"] == "email~peter@example.org"
 
 
 # --------------------------------------------------------------------- #
@@ -547,7 +875,7 @@ def test_self_inbox_drain_submits_listener_task(fake_client, fed_config, isolate
     assert payload["remote_task_id"] == "remote-st-9"
     assert name.startswith("federated:m-listener-1")
     assert d.tasks_submitted == 1
-    # consumed like a peer inbox file
+    # consumed like a transport inbox file
     assert not f.exists()
 
 
@@ -555,8 +883,8 @@ def test_self_inbox_drain_reply_with_origin_completes(fake_client, fed_config, i
     """A listener-received reply completes the stage forwarded to its sender.
 
     ``_origin.peer`` is the only sender attribution the listener path has
-    (F-03 keeps token→peer mapping out of scope); the (scope, stage) pair
-    must still exist in the recorded correlation map.
+    (F-03 keeps token→recipient mapping out of scope); the (scope, stage)
+    pair must still exist in the recorded correlation map.
     """
     d = make_daemon(fake_client, fed_config, isolated_fs)
     d._forwarded_stages["fed-b"] = {"st-11": "task-11"}
@@ -597,10 +925,10 @@ def test_self_inbox_reply_without_origin_does_not_complete(
     assert not f.exists()
 
 
-def test_self_inbox_reply_naming_other_peer_does_not_complete(
+def test_self_inbox_reply_naming_other_recipient_does_not_complete(
     fake_client, fed_config, isolated_fs
 ):
-    """A ``_self`` reply naming a peer without a real stage id matches nothing."""
+    """A ``_self`` reply naming a recipient without a real stage id matches nothing."""
     d = make_daemon(fake_client, fed_config, isolated_fs)
     d._forwarded_stages["fed-b"] = {"st-13": "task-13"}
     d._in_flight["federation"] = 1
@@ -608,7 +936,7 @@ def test_self_inbox_reply_naming_other_peer_does_not_complete(
         "message_id": "m-spoof-origin", "type": "result", "direction": "reply",
         "capability": "image.gen", "remote_task_id": "st-13",
         "payload": {"out": "injected"},
-        # claims to come from a peer whose scope holds no such stage
+        # claims to come from a recipient whose scope holds no such stage
         "_origin": {"peer": "fed-c"},
     }
     f = _write_self_inbox(isolated_fs, forged)
@@ -620,11 +948,14 @@ def test_self_inbox_reply_naming_other_peer_does_not_complete(
 
 
 def test_inbox_loop_wires_self_inbox_drain(fake_client, fed_config, isolated_fs):
-    """One inbox-thread cycle drains _self first, then every peer's inbox."""
-    d = make_daemon(fake_client, fed_config, isolated_fs)
+    """One inbox-thread cycle drains _self first, then the transport inboxes."""
+    register(isolated_fs, "http")
+    d = make_routed_daemon(
+        fake_client, fed_config, isolated_fs, FakeTransport(),
+    )
     d._forwarded_stages["fed-b"] = {"st-21": "task-21"}
     d._in_flight["federation"] = 1
-    # listener-received forward + a reply delivered into the peer's inbox
+    # listener-received forward + a reply delivered into the transport inbox
     _write_self_inbox(
         isolated_fs,
         {
@@ -633,13 +964,14 @@ def test_inbox_loop_wires_self_inbox_drain(fake_client, fed_config, isolated_fs)
             "payload": {"x": 1},
         },
     )
-    _write_inbox(
-        "fed-b",
+    _write_transport_inbox(
+        "http",
         isolated_fs,
         {
             "message_id": "lp-2", "type": "result", "direction": "reply",
             "capability": "image.gen", "remote_task_id": "st-21",
             "payload": {"y": 2},
+            "_origin": {"peer": "fed-b"},
         },
     )
 
@@ -647,11 +979,11 @@ def test_inbox_loop_wires_self_inbox_drain(fake_client, fed_config, isolated_fs)
         d._stop_event.set()
 
     # _sleep is the loop's only exit: the first call to it ends after
-    # exactly one full cycle (self drain → peer drains → sleep-stop).
+    # exactly one full cycle (self drain → transport drains → sleep-stop).
     d._sleep = stop_sleep  # type: ignore[method-assign]
     d._inbox_loop()
     assert len(fake_client.submit_calls) == 1  # forward drained from _self
-    assert len(fake_client.complete_calls) == 1  # reply drained from fed-b
+    assert len(fake_client.complete_calls) == 1  # reply drained from the http transport
     inbox = isolated_fs / "federation" / "_self" / "inbox"
     assert not list(inbox.glob("*.json"))
 
@@ -666,11 +998,11 @@ def test_duplicate_message_id_ignored(fake_client, fed_config, isolated_fs):
         "message_id": "dup-1", "type": "task", "direction": "forward",
         "capability": "image.gen", "remote_task_id": "r", "payload": {},
     }
-    f1 = _write_inbox("fed-b", isolated_fs, env)
-    d._process_inbox_file(fed_config.peers[0], f1)
+    f1 = _write_transport_inbox("http", isolated_fs, env)
+    d._process_inbox_file("fed-b", f1)
     # re-deliver the same message_id
-    f2 = _write_inbox("fed-b", isolated_fs, env)
-    action = d._process_inbox_file(fed_config.peers[0], f2)
+    f2 = _write_transport_inbox("http", isolated_fs, env)
+    action = d._process_inbox_file("fed-b", f2)
     assert action == "duplicate"
     # submitted exactly once
     assert len(fake_client.submit_calls) == 1
@@ -682,20 +1014,20 @@ def test_duplicate_message_id_ignored(fake_client, fed_config, isolated_fs):
 
 def test_inbox_file_no_message_id_skipped(fake_client, fed_config, isolated_fs):
     d = make_daemon(fake_client, fed_config, isolated_fs)
-    inbox = isolated_fs / "federation" / "fed-b" / "inbox"
+    inbox = isolated_fs / "federation" / "inbox" / "http"
     inbox.mkdir(parents=True, exist_ok=True)
     f = inbox / "no-id.json"
     f.write_text(json.dumps({"type": "task"}))
-    assert d._process_inbox_file(fed_config.peers[0], f) == "skipped"
+    assert d._process_inbox_file("fed-b", f) == "skipped"
 
 
 def test_inbox_file_unreadable_skipped(fake_client, fed_config, isolated_fs):
     d = make_daemon(fake_client, fed_config, isolated_fs)
-    inbox = isolated_fs / "federation" / "fed-b" / "inbox"
+    inbox = isolated_fs / "federation" / "inbox" / "http"
     inbox.mkdir(parents=True, exist_ok=True)
     f = inbox / "broken.json"
     f.write_text("{not json")
-    assert d._process_inbox_file(fed_config.peers[0], f) == "skipped"
+    assert d._process_inbox_file("fed-b", f) == "skipped"
 
 
 def test_inbox_unknown_direction_skipped(fake_client, fed_config, isolated_fs):
@@ -704,51 +1036,58 @@ def test_inbox_unknown_direction_skipped(fake_client, fed_config, isolated_fs):
         "message_id": "weird", "type": "other", "direction": "sideways",
         "capability": "image.gen", "payload": {},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    assert d._process_inbox_file(fed_config.peers[0], f) == "skipped"
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file("fed-b", f) == "skipped"
 
 
 # --------------------------------------------------------------------- #
-# _process_inbox drains the directory
+# transport inbox drain
 # --------------------------------------------------------------------- #
 
-def test_process_inbox_drains_directory(
+def test_process_transport_inbox_drains_directory(
     fake_client, fed_config, isolated_fs
 ):
     d = make_daemon(fake_client, fed_config, isolated_fs)
-    _write_inbox("fed-b", isolated_fs, {
+    register(isolated_fs, "http")
+    d.registry.reconcile()
+    _write_transport_inbox("http", isolated_fs, {
         "message_id": "a", "type": "task", "direction": "forward",
         "capability": "image.gen", "remote_task_id": "r", "payload": {},
     })
-    _write_inbox("fed-b", isolated_fs, {
+    _write_transport_inbox("http", isolated_fs, {
         "message_id": "b", "type": "task", "direction": "forward",
         "capability": "image.gen", "remote_task_id": "r2", "payload": {},
     })
-    inbox = isolated_fs / "federation" / "fed-b" / "inbox"
-    n = d._process_inbox(fed_config.peers[0])
+    inbox = isolated_fs / "federation" / "inbox" / "http"
+    n = d._process_transport_inbox("http")
     assert n == 2
     assert len(fake_client.submit_calls) == 2
     assert list(inbox.iterdir()) == []  # all drained
 
 
-def test_process_inbox_ignores_dotfiles(fake_client, fed_config, isolated_fs):
+def test_process_transport_inbox_ignores_dotfiles(
+    fake_client, fed_config, isolated_fs
+):
     d = make_daemon(fake_client, fed_config, isolated_fs)
-    inbox = isolated_fs / "federation" / "fed-b" / "inbox"
-    inbox.mkdir(parents=True, exist_ok=True)
+    register(isolated_fs, "http")
+    d.registry.reconcile()
+    inbox = isolated_fs / "federation" / "inbox" / "http"
     (inbox / ".lock").write_text("x")
-    assert d._process_inbox(fed_config.peers[0]) == 0
+    assert d._process_transport_inbox("http") == 0
 
 
-def test_process_inbox_missing_dir_returns_zero(fake_client, fed_config, isolated_fs):
+def test_process_transport_inbox_missing_dir_returns_zero(
+    fake_client, fed_config, isolated_fs
+):
     d = make_daemon(fake_client, fed_config, isolated_fs)
-    assert d._process_inbox(fed_config.peers[0]) == 0
+    assert d._process_transport_inbox("email") == 0
 
 
 # --------------------------------------------------------------------- #
 # sync cycle
 # --------------------------------------------------------------------- #
 
-def test_sync_one_peer_runs_outbox_then_inbox(
+def test_sync_one_transport_runs_outbox_then_inbox(
     fake_client, fed_config, isolated_fs
 ):
     transport = FakeTransport(inbox_payloads={
@@ -757,49 +1096,83 @@ def test_sync_one_peer_runs_outbox_then_inbox(
             "capability": "image.gen", "remote_task_id": "r", "payload": {},
         }
     })
-    d = make_daemon(
-        fake_client, fed_config, isolated_fs,
-        transport_factory=lambda peer: transport,
-    )
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, transport)
     # seed an outbox file
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
-    outbox.mkdir(parents=True, exist_ok=True)
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     (outbox / "x.json").write_text(json.dumps({"message_id": "x"}))
 
-    result = d._sync_one_peer(fed_config.peers[0])
+    manifest = d.registry.transports["http"]
+    result = d._sync_one_transport(manifest)
     assert result["sent"] == ["x"]
     assert result["received"] == ["m-in-1"]
     assert len(transport.outbox_calls) == 1
     assert len(transport.inbox_calls) == 1
+    assert transport.outbox_calls[0] == outbox
+    assert transport.inbox_calls[0] == isolated_fs / "federation" / "inbox" / "http"
 
 
-def test_sync_one_peer_no_factory_returns_empty(
+def test_sync_one_transport_no_factory_returns_empty(
     fake_client, fed_config, isolated_fs
 ):
+    register(isolated_fs, "http")
     d = make_daemon(fake_client, fed_config, isolated_fs, transport_factory=None)
-    assert d._sync_one_peer(fed_config.peers[0]) == {"sent": [], "received": []}
+    d.registry.reconcile()
+    manifest = d.registry.transports["http"]
+    assert d._sync_one_transport(manifest) == {"sent": [], "received": []}
 
 
-def test_sync_one_peer_factory_failure_returns_empty(
+def test_sync_one_transport_factory_failure_returns_empty(
     fake_client, fed_config, isolated_fs
 ):
-    def boom(peer):
+    def boom(manifest):
         raise ConnectionError("nope")
-    d = make_daemon(
-        fake_client, fed_config, isolated_fs, transport_factory=boom
-    )
-    assert d._sync_one_peer(fed_config.peers[0]) == {"sent": [], "received": []}
+    register(isolated_fs, "http")
+    d = make_daemon(fake_client, fed_config, isolated_fs, transport_factory=boom)
+    d.registry.reconcile()
+    manifest = d.registry.transports["http"]
+    assert d._sync_one_transport(manifest) == {"sent": [], "received": []}
 
 
-def test_get_transport_cached(fake_client, fed_config, isolated_fs):
+def test_get_transport_cached_per_transport(fake_client, fed_config, isolated_fs):
     calls: list[str] = []
-    def factory(peer):
-        calls.append(peer.id)
+    def factory(manifest):
+        calls.append(manifest.name)
         return FakeTransport()
+    register(isolated_fs, "http")
     d = make_daemon(fake_client, fed_config, isolated_fs, transport_factory=factory)
-    d._sync_one_peer(fed_config.peers[0])
-    d._sync_one_peer(fed_config.peers[0])
-    assert calls == ["fed-b"]  # built once, cached
+    d.registry.reconcile()
+    manifest = d.registry.transports["http"]
+    d._sync_one_transport(manifest)
+    d._sync_one_transport(manifest)
+    assert calls == ["http"]  # built once, cached
+
+
+def test_sync_loop_iterates_registered_transports(
+    fake_client, fed_config, isolated_fs
+):
+    """The sync thread sweeps each registered transport's file tree."""
+    t1 = FakeTransport()
+    t2 = FakeTransport()
+    transports = {"http": t1, "email": t2}
+
+    def factory(manifest):
+        return transports[manifest.name]
+
+    register(isolated_fs, "http")
+    register(isolated_fs, "email")
+    d = make_daemon(fake_client, fed_config, isolated_fs, transport_factory=factory)
+    d.registry.reconcile()
+
+    def stop_sleep(seconds: float) -> None:
+        d._stop_event.set()
+
+    d._sleep = stop_sleep  # type: ignore[method-assign]
+    d._sync_loop()
+    outbox_http = isolated_fs / "federation" / "outbox" / "http"
+    outbox_email = isolated_fs / "federation" / "outbox" / "email"
+    assert outbox_http in t1.outbox_calls
+    assert outbox_email in t2.outbox_calls
 
 
 # --------------------------------------------------------------------- #
@@ -810,26 +1183,28 @@ def test_end_to_end_forward_then_reply_completes_stage(
     fake_client, fed_config, isolated_fs
 ):
     """Claim a stage, forward it, then a reply inbox file completes the stage."""
-    d = make_daemon(fake_client, fed_config, isolated_fs)
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
     # 1. claim + forward
     fake_client._claims = [
         {"stage_id": "st-42", "task_id": "task-42", "capability": "image.gen",
          "payload": {"prompt": "x"}}
     ]
     d._claim_and_forward("image.gen")
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     assert len(list(outbox.iterdir())) == 1
     env_out = json.loads(next(outbox.iterdir()).read_text())
     assert env_out["remote_task_id"] == "st-42"
 
-    # 2. reply arrives in inbox, correlating via remote_task_id == st-42
+    # 2. reply arrives in the transport inbox, correlating via st-42
     reply = {
         "message_id": "reply-42", "type": "result", "direction": "reply",
         "capability": "image.gen", "remote_task_id": "st-42",
         "payload": {"image": "data-url"},
+        "_origin": {"peer": "fed-b"},
     }
-    f = _write_inbox("fed-b", isolated_fs, reply)
-    action = d._process_inbox_file(fed_config.peers[0], f)
+    f = _write_transport_inbox("http", isolated_fs, reply)
+    action = d._process_inbox_file("fed-b", f)
     assert action == "completed"
     assert fake_client.complete_calls == [("task-42", "st-42", {"image": "data-url"})]
     assert d._forwarded_stages == {}
@@ -855,8 +1230,16 @@ def test_write_status_writes_json(fake_client, fed_config, isolated_fs):
     assert st["tasks_submitted"] == 5
     assert st["stages_completed"] == 2
     assert st["heartbeat_status"] == "ok"
-    assert st["peers"] == ["fed-b"]
+    assert st["recipients"] == ["fed-b"]
     assert st["forward_caps"] == ["image.gen"]
+
+
+def test_status_lists_registered_transports(fake_client, fed_config, isolated_fs):
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
+    d._write_status()
+    st = json.loads((isolated_fs / "federation_status.json").read_text())
+    assert st["transports"] == ["http"]
 
 
 # --------------------------------------------------------------------- #
@@ -866,12 +1249,13 @@ def test_write_status_writes_json(fake_client, fed_config, isolated_fs):
 def test_daemon_start_stop_smoke(fake_client, fed_config, isolated_fs):
     """Start the threaded daemon, let it tick, then stop it cleanly."""
     transport = FakeTransport()
+    register(isolated_fs, "http")
     d = FederationDaemon(
         fake_client,
         {"heartbeat_interval": 0.05},
         fed_config=fed_config,
         forward_caps=["image.gen"],
-        transport_factory=lambda peer: transport,
+        transport_factory=lambda manifest: transport,
         base_dir=isolated_fs,
         intervals={"heartbeat": 0.05, "claim": 0.05, "sync": 0.05, "inbox": 0.05},
     )
@@ -914,35 +1298,99 @@ def test_build_parser_help():
     assert ns.config == "/tmp/x.yaml"
 
 
-def test_main_no_peers_returns_error(tmp_path, monkeypatch):
+def test_main_no_recipients_returns_error(tmp_path, monkeypatch):
     monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
-    # node.yaml without peers
+    # node.yaml without recipients
     (tmp_path / "node.yaml").write_text("node_name: fed-a\nfederation: {}\n")
     rc = main(["--config", str(tmp_path / "node.yaml")])
     assert rc == 1
 
 
-def test_main_relay_client_init_failure_returns_error(monkeypatch, tmp_path):
-    """main() returns 1 if the relay client cannot be initialised."""
-    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
-    (tmp_path / "node.yaml").write_text(
-        "node_name: fed-a\nfederation:\n  peers:\n"
-        "    - id: fed-b\n      endpoint: https://b\n      token: t\n"
-    )
+def _stub_relay_client(monkeypatch):
+    """Stub the node-framework relay client init path used by ``main()``."""
     import federation.federation_node as mod
     import nodes.common.node_utils as nu
-    import nodes.common.relay_client as rc
+    import nodes.common.relay_client as rc_mod
 
-    def boom_load_meta():
-        raise RuntimeError("no ai-relay-agent.json")
-    monkeypatch.setattr(nu, "load_meta", boom_load_meta)
-    # main() imports load_meta from nodes.common.node_utils at call time
-    # (it does a ``from ... import load_meta``), so patching the attribute
-    # on the source module is sufficient.
-    rc_out = main(["--config", str(tmp_path / "node.yaml")])
-    assert rc_out == 1
-    # ensure we did not start a daemon (no threads spawned): just assert rc.
-    _ = mod  # silence unused import linter
+    monkeypatch.setattr(nu, "load_meta", lambda: {"node_id": "fed-a-node"})
+    monkeypatch.setattr(rc_mod, "_effective_config", lambda: {"heartbeat_interval": 30})
+
+    class StubRC:
+        def __init__(self, meta, cfg):
+            self.meta = meta
+            self.base_url = "http://stub"
+
+    monkeypatch.setattr(rc_mod, "RelayClient", StubRC)
+    return mod
+
+
+def _write_node_yaml(tmp_path, content: str) -> Any:
+    (tmp_path / "node.yaml").write_text(content)
+    return tmp_path / "node.yaml"
+
+
+def test_main_builds_daemon_from_recipients_config(monkeypatch, tmp_path):
+    """The production daemon is wired with the file's recipients + factory."""
+    mod = _stub_relay_client(monkeypatch)
+    cfg_path = _write_node_yaml(
+        tmp_path,
+        "node_name: fed-a\nfederation:\n  recipients:\n"
+        "    - id: fed-b\n      age_recipient: age1x\n"
+        "      routes:\n        - http~https://b\n"
+        "  offer:\n    - capability: image.gen\n",
+    )
+    captured: dict[str, Any] = {}
+
+    class StubDaemon:
+        def __init__(self, client, cfg, **kw):
+            captured["client"] = client
+            captured["cfg"] = cfg
+            captured.update(kw)
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(mod, "FederationDaemon", StubDaemon)
+    rc = main(["--config", str(cfg_path)])
+    assert rc == 0
+    fed_cfg = captured["fed_config"]
+    assert [r.id for r in fed_cfg.recipients] == ["fed-b"]
+    factory = captured["transport_factory"]
+    # the factory builds the HTTP wrapper per registered transport name
+    from federation.manifest import TransportManifest
+
+    t = factory(TransportManifest(name="http"))
+    from federation.transports.http_transport import HttpTransport
+
+    assert isinstance(t, HttpTransport)
+    # an unimplemented transport name fails loudly (the daemon skips it)
+    with pytest.raises(LookupError):
+        factory(TransportManifest(name="email"))
+
+
+def test_main_dual_reads_legacy_peers_into_recipients(monkeypatch, tmp_path):
+    """Dual-read: an old ``peers:`` config satisfies the recipient gate."""
+    mod = _stub_relay_client(monkeypatch)
+    cfg_path = _write_node_yaml(
+        tmp_path,
+        "node_name: fed-a\nfederation:\n  peers:\n"
+        "    - id: fed-b\n      endpoint: https://b/\n      token: fed_t_secret\n",
+    )
+    captured: dict[str, Any] = {}
+
+    class StubDaemon:
+        def __init__(self, client, cfg, **kw):
+            captured.update(kw)
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(mod, "FederationDaemon", StubDaemon)
+    rc = main(["--config", str(cfg_path)])
+    assert rc == 0
+    fed_cfg = captured["fed_config"]
+    r = fed_cfg.recipient("fed-b")  # the legacy peer became a recipient
+    assert r.routes == ("http~https://b",)
 
 
 # --------------------------------------------------------------------- #
@@ -951,13 +1399,13 @@ def test_main_relay_client_init_failure_returns_error(monkeypatch, tmp_path):
 
 def test_fairuse_not_enforced_by_default(fake_client, fed_config, isolated_fs):
     """No registry → no gating; all claims succeed (regression guard)."""
-    fake_client._claims = [
-        {"stage_id": f"st-{i}", "task_id": f"tk-{i}", "capability": "image.gen",
-         "payload": {"prompt": "cat"}}
-        for i in range(5)
-    ]
-    d = make_daemon(fake_client, fed_config, isolated_fs)
-    for _ in range(5):
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
+    for i in range(5):
+        fake_client._claims = [
+            {"stage_id": f"st-{i}", "task_id": f"tk-{i}", "capability": "image.gen",
+             "payload": {"prompt": "cat"}}
+        ]
         d._claim_and_forward("image.gen")
     assert len(fake_client.claim_calls) == 5
     assert d.tasks_forwarded == 5
@@ -973,7 +1421,8 @@ def test_fairuse_blocks_claim_when_parallel_exhausted(
         "image.gen", max_parallel=1, max_daily=50, state_dir=isolated_fs,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
-    d = make_daemon(fake_client, fed_config, isolated_fs)
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
     d.fairuse = reg
 
     # First claim succeeds.
@@ -997,7 +1446,7 @@ def test_fairuse_blocks_claim_when_parallel_exhausted(
 
 
 def test_fairuse_releases_slot_on_reply_completion(
-    fake_client, fed_config, isolated_fs, peer
+    fake_client, fed_config, isolated_fs, recipient
 ):
     """Reply completing a stage frees the parallel slot for a new claim."""
     from federation.fairuse import FairUse, FairUseRegistry
@@ -1006,7 +1455,8 @@ def test_fairuse_releases_slot_on_reply_completion(
         "image.gen", max_parallel=1, max_daily=50, state_dir=isolated_fs,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
-    d = make_daemon(fake_client, fed_config, isolated_fs)
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
     d.fairuse = reg
 
     # Forward a stage.
@@ -1017,7 +1467,7 @@ def test_fairuse_releases_slot_on_reply_completion(
     d._claim_and_forward("image.gen")
     assert pol.in_flight == 1
 
-    # Deliver the reply → inbox.
+    # Deliver the reply → transport inbox.
     reply = {
         "message_id": "m-reply-1",
         "type": "result",
@@ -1025,9 +1475,15 @@ def test_fairuse_releases_slot_on_reply_completion(
         "capability": "image.gen",
         "remote_task_id": "st-1",
         "payload": {"image": "data"},
+        "_origin": {"peer": "fed-b"},
     }
-    path = _write_inbox(peer.id, isolated_fs, reply)
-    d._process_inbox(peer)
+    f = _write_transport_inbox("http", isolated_fs, reply)
+    assert d._process_self_inbox() == 0
+    transport_inbox = isolated_fs / "federation" / "inbox" / "http"
+    n = d._process_transport_inbox("http")
+    assert n == 1
+    d._process_inbox_file("fed-b", transport_inbox / "m-reply-1.json") \
+        if (transport_inbox / "m-reply-1.json").exists() else None
     assert d.stages_completed == 1
     # Slot freed.
     assert pol.in_flight == 0
@@ -1040,7 +1496,7 @@ def test_fairuse_releases_slot_on_reply_completion(
     d._claim_and_forward("image.gen")
     assert d.tasks_forwarded == 2
     assert pol.in_flight == 1
-    _ = path  # file is consumed by _process_inbox
+    _ = f  # file consumed by the drain
 
 
 def test_fairuse_daily_cap_blocks_after_n(
@@ -1053,7 +1509,8 @@ def test_fairuse_daily_cap_blocks_after_n(
         "image.gen", max_parallel=50, max_daily=2, state_dir=isolated_fs,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
-    d = make_daemon(fake_client, fed_config, isolated_fs)
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
     d.fairuse = reg
 
     for i in range(2):
@@ -1074,86 +1531,22 @@ def test_fairuse_daily_cap_blocks_after_n(
     assert d.tasks_forwarded == 2
     assert fake_client.claim_calls == ["image.gen", "image.gen"]  # only 2
 
-def test_forward_routes_via_transport_tilde_recipient(
+
+def test_fairuse_slot_released_when_gate_fails(
     fake_client, fed_config, isolated_fs
 ):
-    """The stage payload names the route; the envelope carries it."""
-    d = make_daemon(fake_client, fed_config, isolated_fs)
-    peer = fed_config.peers[0]
-    stage = {
-        "stage_id": "stage_01",
-        "task_id": "task_42",
-        "capability": "image.gen",
-        "payload": {
-            "remote": peer.id,
-            "route": "imsg~ronny.pietschke@icloud.com",
-        },
-    }
-    mid = d._write_forward_file(peer, stage)
-    assert mid is not None
-    outbox = isolated_fs / "federation" / peer.id / "outbox"
-    files = list(outbox.rglob("*.json"))
-    assert len(files) == 1
-    env = json.loads(files[0].read_text())
-    assert env["route"] == "imsg~ronny.pietschke@icloud.com"
+    """A stage the manifest gate rejects releases the consumed slot."""
+    from federation.fairuse import FairUse, FairUseRegistry
 
-
-def test_oversized_task_is_rejected_before_forwarding(
-    fake_client, fed_config, isolated_fs
-):
-    """A task larger than the transport's declared limit never reaches the outbox."""
-    d = make_daemon(fake_client, fed_config, isolated_fs)
-    peer = fed_config.peers[0]
-    d.registry.register(
-        "email", TransportManifest(name="email", max_task_bytes=1024)
+    pol = FairUse(
+        "image.gen", max_parallel=50, max_daily=50, state_dir=isolated_fs,
     )
-    stage = {
-        "stage_id": "stage_01",
-        "task_id": "task_42",
-        "capability": "image.gen",
-        "payload": {
-            "remote": peer.id,
-            "route": "email~ronny@example.org",
-            "blob": "x" * 5000,
-        },
-    }
-    with pytest.raises(TaskTooLargeForRoute):
-        d._write_forward_file(peer, stage)
-    outbox = isolated_fs / "federation" / peer.id / "outbox"
-    assert not list(outbox.rglob("*.json"))
-
-
-def test_task_within_limit_is_forwarded(fake_client, fed_config, isolated_fs):
-    d = make_daemon(fake_client, fed_config, isolated_fs)
-    peer = fed_config.peers[0]
-    d.registry.register(
-        "email", TransportManifest(name="email", max_task_bytes=1024 * 1024)
-    )
-    stage = {
-        "stage_id": "stage_02",
-        "task_id": "task_43",
-        "capability": "image.gen",
-        "payload": {
-            "remote": peer.id,
-            "route": "email~ronny@example.org",
-            "blob": "x" * 100,
-        },
-    }
-    mid = d._write_forward_file(peer, stage)
-    assert mid is not None
-
-
-def test_daemon_reconciles_registry_on_start(fake_client, fed_config, isolated_fs):
-    """Dropping a manifest into registry/ registers the transport at runtime.
-
-    The daemon's registry is rooted at the federation root (D-02) — so the
-    transport tree appears under ``federation/outbox/<name>`` (correction C1),
-    not under ``federation/<name>/outbox``.
-    """
-    d = make_daemon(fake_client, fed_config, isolated_fs)
-    reg_dir = isolated_fs / "federation" / "registry"
-    reg_dir.mkdir(parents=True, exist_ok=True)
-    (reg_dir / "email.yaml").write_text("name: email\nmax_task_bytes: 10485760\n")
-    d.registry.reconcile()
-    assert "email" in d.registry.transports
-    assert (isolated_fs / "federation" / "outbox" / "email").is_dir()
+    reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
+    d = make_daemon(fake_client, fed_config, isolated_fs)  # no transports registered
+    d.fairuse = reg
+    fake_client._claims = [
+        {"stage_id": "s", "task_id": "t", "capability": "image.gen", "payload": {}}
+    ]
+    d._claim_and_forward("image.gen")
+    assert d.tasks_forwarded == 0
+    assert pol.in_flight == 0  # released, not leaked

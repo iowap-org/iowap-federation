@@ -1,56 +1,43 @@
-"""Federation Daemon (T-096 / T-101 / T-102).
+"""Federation Daemon (T-096 / T-101 / T-102 / T-118 address model).
 
 The daemon that runs the claim/forward/complete loop + sync cycle. It is the
-bridge between a local AI-Relay and one or more remote FedNodes.
+bridge between a local AI-Relay and remote recipients over registered
+transports.
 
 Architecture (threads, mirrors ``nodes.common.node_daemon``)::
 
     Thread 1: Heartbeat  — heartbeats ``federation`` + the approved forward
               capabilities to the local relay (``RelayClient``).
     Thread 2: Claim loop — claims stages for the approved forward caps; on
-              claim, writes a forward envelope to the target peer's outbox.
-    Thread 3: Sync cycle — ``sync_outbox()`` → ``sync_inbox()`` → cleanup
-              per peer. T-102: the transport now drives the ACK/retry
-              lifecycle; the daemon owns the :class:`LifecycleRegistry`
-              and the per-peer :class:`Crypto` (E2EE, T-101).
-    Thread 4: Inbox processing — reads each peer's inbox files: a ``forward``
-              message is re-submitted as a normal task into the local relay
-              (``submit_simple_task``); a ``reply`` message completes the
-              originator's own stage (correlated via ``remote_task_id``).
+              claim, resolves the recipient + route and writes a forward
+              envelope into the route's transport outbox.
+    Thread 3: Sync cycle — reconcile the transport registry, then for every
+              registered transport: ``sync_outbox()`` → ``sync_inbox()``,
+              and an archive/prune sweep per remote scope.
+    Thread 4: Inbox processing — drains the listener's ``_self/inbox`` and
+              every registered transport's ``inbox/<transport>/``: a
+              ``task``/``forward`` message is re-submitted as a normal task
+              into the local relay (``submit_simple_task``); a
+              ``result``/``reply`` message completes the originator's own
+              stage (correlated via ``remote_task_id``).
 
-The pure logic (``_build_forward_envelope`` / ``_claim_and_forward`` /
-``_process_inbox_file`` / ``_process_inbox``) is kept free of threads and
-network so unit tests exercise it directly with a fake ``RelayClient``.
+T-118 address model: the daemon does NOT know peers. It knows the
+configured **recipients** (``federation.recipients``: id, age key, routes
+``<transport>~<recipient>``) and the **transport registry**
+(``registry/<name>.yaml`` — file presence means registered). Routing
+resolves recipient → route; a transport without a manifest entry is never
+addressed, and the manifest's ``max_task_bytes`` is enforced BEFORE the task
+is routed (an overshoot is terminal — the stage is dropped, never retried).
+Per-transport directories (``<root>/{inbox,outbox,status,media}/<name>/``)
+are created by the registry on registration — nothing else creates them.
+
+The pure logic (``_route_for_stage`` / ``_build_forward_envelope`` /
+``_claim_and_forward`` / ``_process_inbox_file`` / ``_sync_one_transport``)
+is kept free of threads and network so unit tests exercise it directly with
+a fake ``RelayClient``.
 
 Entry point: console script ``federation-daemon`` (``[project.scripts]``).
-Config from ``~/.relay/node.yaml`` (``federation`` section, T-095).
-
-T-101 E2EE: when a ``Crypto`` factory is supplied (``crypto_factory=``),
-the daemon builds one :class:`federation.crypto.Crypto` per peer and
-attaches it to the peer's transport (so outbound envelopes are sealed)
-and uses it to decrypt inbound inbox files (the listener writes
-plaintext to disk, but a daemon may also receive files placed by other
-means). The default is plaintext (no crypto) — backwards compatible.
-
-T-102 lifecycle: every forward message is tracked in a
-:class:`federation.lifecycle.LifecycleRegistry`; the state machine
-(``CREATED → ENCRYPTED → QUEUED → SENT → ACKED → COMPLETED → ARCHIVED``,
-terminal ``FAILED/EXPIRED/REJECTED``) is advanced as the daemon/transport
-progress the message. Replay dedupe uses
-:class:`federation.lifecycle.ReplayGuard` (TTL-pruned). Async transports
-move a sent message to ``PENDING_REMOTE_RESPONSE`` so a worker does not
-block on the remote.
-
-In-memory reply correlation (``_forwarded_stages``, peer-scoped:
-``peer.id`` → ``remote_task_id`` → ``task_id``); the durable shadow lives
-in the SQLite index (T-103/T-110). A reply may only complete a stage whose
-correlation was recorded under the *same peer scope* (F-02).
-
-Fair-Use enforcement (T-099) is optional: the daemon accepts a
-``FairUseRegistry``. When the registry is ``enforce=False`` (the default)
-no claim is gated. When enforced, ``_claim_and_forward`` reserves a
-parallel+daily slot on a successful claim and ``_process_inbox_file``
-releases the parallel slot when the reply completes the stage.
+Config from ``~/.relay/node.yaml`` (``federation`` section, T-095/T-118).
 """
 
 from __future__ import annotations
@@ -69,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from federation.config import NodeConfig, Peer, load_node_config
+from federation.config import NodeConfig, Recipient, load_node_config
 from federation.crypto import Crypto, CryptoError
 from federation.envelope import open as envelope_open
 from federation.errors import TaskTooLargeForRoute
@@ -88,13 +75,16 @@ from federation.lifecycle import (
     atomic_write_json,
     emit_event,
 )
+from federation.manifest import TransportManifest
 from federation.paths import (
     archive_dir as _archive_dir,
     ensure_federation_dirs,
     federation_root,
     remote_dirs,
+    transport_dirs,
 )
 from federation.registry import TransportRegistry
+from federation.routing import RouteError, parse_route
 
 log = logging.getLogger("federation.daemon")
 
@@ -104,34 +94,17 @@ log = logging.getLogger("federation.daemon")
 
 HEARTBEAT_INTERVAL = 30.0      # seconds, like the node daemon
 CLAIM_INTERVAL = 2.0           # poll the scheduler for claimable stages
-SYNC_INTERVAL = 5.0            # outbox→inbox sweep per peer
+SYNC_INTERVAL = 5.0            # outbox→inbox sweep per transport
 INBOX_INTERVAL = 1.0           # drain the inboxes
 _SHUTDOWN_GRACE = 5.0          # join timeout per thread
 
 # The synthetic capability this FedNode advertises to its local relay.
 FEDERATION_CAP = "federation"
 
-# Not a remote peer: the name of the remote connection the listener writes
-# to. Every HTTP-received ``POST /fed/v1/inbox`` message lands in
+# Not a remote recipient: the name of the remote connection the listener
+# writes to. Every HTTP-received ``POST /fed/v1/inbox`` message lands in
 # ``federation/_self/inbox/`` and the inbox thread drains it back (F-01).
 _SELF_REMOTE = "_self"
-
-
-@dataclass(frozen=True)
-class _InboxScope:
-    """Peer-like scope for inbox processing.
-
-    A real :class:`federation.config.Peer` cannot represent the listener's
-    own inbox (``Peer`` validates ``endpoint``/``token`` as non-empty); the
-    inbox processor only needs ``.id`` (crypto lookup + index attribution),
-    so the ``_self`` drain uses this bare-id scope.
-    """
-
-    id: str
-
-
-# The scope for all ``_self`` inbox files (never mutated — safe to share).
-_SELF_SCOPE = _InboxScope(_SELF_REMOTE)
 
 
 def _utcnow() -> datetime:
@@ -213,13 +186,14 @@ class TransportLike(Protocol):
     def close(self) -> None: ...
 
 
-# Factory: build a connected transport for a peer. ``main`` supplies a real
-# factory (HttpTransport.connect); tests inject a fake factory.
-TransportFactory = Callable[[Peer], TransportLike]
+# Factory: build a connected transport wrapper for a registered transport
+# (T-118: one wrapper per transport NAME, from its manifest). ``main``
+# supplies the real factory (the HTTP wrapper); tests inject a fake.
+TransportFactory = Callable[[TransportManifest], TransportLike]
 
-# Factory: build a :class:`federation.crypto.Crypto` for a peer (T-101 E2EE).
-# Returns ``None`` when no crypto is configured for the peer (plaintext mode).
-CryptoFactory = Callable[[Peer], "Crypto | None"]
+# Factory: build a :class:`federation.crypto.Crypto` for a recipient
+# (T-101 E2EE). Returns ``None`` when no crypto is configured (plaintext).
+CryptoFactory = Callable[[Recipient], "Crypto | None"]
 
 
 # ---------------------------------------------------------------------------
@@ -229,10 +203,11 @@ CryptoFactory = Callable[[Peer], "Crypto | None"]
 class FederationDaemon:
     """The claim/forward/complete + sync cycle daemon.
 
-    The pure helpers (``_build_forward_envelope``, ``_claim_and_forward``,
-    ``_process_inbox_file``, ``_process_inbox``, ``_sync_one_peer``) do not
-    touch threads or the network and are the unit-test surface. ``run()``
-    starts the four threads described in the plan.
+    The pure helpers (``_route_for_stage``, ``_build_forward_envelope``,
+    ``_claim_and_forward``, ``_process_inbox_file``,
+    ``_sync_one_transport``, ``_archive_terminal``) do not touch threads or
+    the network and are the unit-test surface. ``run()`` starts the four
+    threads described in the module docstring.
     """
 
     def __init__(
@@ -254,7 +229,7 @@ class FederationDaemon:
         self.client = client
         self.cfg = cfg
         self.fed_config = fed_config or load_node_config()
-        # Capabilities whose stages this FedNode forwards to a remote peer.
+        # Capabilities whose stages this FedNode forwards to a remote side.
         # In production these are the admin-approved remote capabilities from
         # node.yaml; tests pass an explicit list.
         self.forward_caps = list(forward_caps) if forward_caps else []
@@ -264,8 +239,8 @@ class FederationDaemon:
 
         # Fair-Use enforcement (T-099). Optional: when ``None`` (or when a
         # registry is present but ``enforce=False``) the daemon never blocks
-        # a claim. When enforced, ``_claim_and_forward`` asks the policy
-        # before calling ``client.claim`` and releases the parallel slot
+        # a claim. When enforced, ``_claim_and_forward`` reserves a
+        # parallel+daily slot on a successful claim and releases the slot
         # when the reply completes (or the stage is abandoned).
         self.fairuse = fairuse_registry or FairUseRegistry(enforce=False)
 
@@ -282,9 +257,7 @@ class FederationDaemon:
         # durable in-flight / today counts (replacing the in-memory
         # ``_in_flight`` for the heartbeat), advances state via
         # ``update_state`` on every transition, and runs an aggressive
-        # archive+prune sweep on the sync cycle. A ``MetadataIndex`` built
-        # per remote (``state.db``) may be passed in; the daemon owns the
-        # archival file sweep.
+        # archive+prune sweep on the sync cycle.
         self.index = index
 
         # T-109: transports self-register via ``registry/<name>.yaml`` under
@@ -313,16 +286,17 @@ class FederationDaemon:
         self._in_flight: dict[str, int] = {}
         self._lock = threading.Lock()
 
-        # Reply correlation, peer-scoped (F-02): ``peer.id`` →
+        # Reply correlation, scope-scoped (F-02): ``recipient id`` →
         # ``remote_task_id`` → ``task_id`` (the stage WE claimed and
-        # forwarded to that peer; we complete it when a reply arrives in
-        # that peer's scope). In-memory cache; the durable shadow lives in
+        # forwarded to that recipient; we complete it when a reply arrives
+        # in that scope). In-memory cache; the durable shadow lives in
         # the index correlation table (same scoping).
         self._forwarded_stages: dict[str, dict[str, str]] = {}
 
-        # Connected transports per peer id (lazy-built on first sync cycle).
+        # Connected transport wrappers per transport name (T-118: one per
+        # registered transport, lazily built on the first sync cycle).
         self._transports: dict[str, TransportLike] = {}
-        # Per-peer Crypto (T-101), built lazily alongside the transport.
+        # Per-recipient Crypto (T-101), built lazily alongside transports.
         self._cryptos: dict[str, Crypto | None] = {}
 
         # Observability counters (status file / smoke test).
@@ -336,55 +310,103 @@ class FederationDaemon:
     # Pure helpers — the unit-test surface
     # ------------------------------------------------------------------ #
 
-    def _peer_for_stage(self, stage: dict[str, Any]) -> Peer | None:
-        """Resolve which peer a claimed stage should be forwarded to.
+    def _route_for_stage(self, stage: dict[str, Any]) -> tuple[Recipient, str] | None:
+        """Resolve which recipient + route a claimed stage is forwarded to.
 
         Resolution order:
-        1. explicit ``stage["payload"]["remote"]`` (peer id),
-        2. exactly one configured peer → that peer,
-        3. ``None`` (unroutable — log + skip).
+        1. explicit ``stage["payload"]["route"]`` (``<transport>~<recipient>``)
+           — the recipient is the one whose routes own that route string;
+        2. ``stage["payload"]["remote"]`` — the recipient id; the route comes
+           from that recipient's routes;
+        3. exactly one configured recipient → that recipient;
+        4. ``None`` (unroutable — log + skip).
+
+        The **manifest gate**: a route is only usable when its transport
+        segment has a manifest in the registry. A recipient whose routes all
+        point at unregistered transports is unroutable (the stage is left
+        claimed, not re-queued). A recipient with several registered routes
+        is addressed via the first one (config order).
         """
-        peers = self.fed_config.peers
-        if not peers:
-            return None
         payload = stage.get("payload") or {}
-        remote = payload.get("remote")
-        if remote:
-            for p in peers:
-                if p.id == remote:
-                    return p
-            log.warning("stage references unknown peer %r", remote)
+        recipients = self.fed_config.recipients
+        if not recipients:
             return None
-        if len(peers) == 1:
-            return peers[0]
-        return None
+        explicit_route = str(payload.get("route") or "")
+        remote = payload.get("remote")
+        recipient: Recipient | None = None
+        route = ""
+        if explicit_route:
+            for r in recipients:
+                if explicit_route in r.routes:
+                    recipient = r
+                    route = explicit_route
+                    break
+            if recipient is None:
+                log.warning(
+                    "stage route %r is not owned by any configured recipient",
+                    explicit_route,
+                )
+                return None
+        elif remote:
+            try:
+                recipient = self.fed_config.recipient(str(remote))
+            except KeyError:
+                log.warning("stage references unknown recipient %r", remote)
+                return None
+        if recipient is None:
+            if len(recipients) == 1:
+                recipient = recipients[0]
+            else:
+                return None
+
+        if not route:
+            registered = [
+                rt for rt in recipient.routes
+                if self.registry.route_for(rt) is not None
+            ]
+            if len(registered) == 1:
+                route = registered[0]
+            elif len(registered) > 1:
+                route = registered[0]
+                log.info(
+                    "recipient %r is reachable via %d registered routes — "
+                    "using the first one: %r",
+                    recipient.id, len(registered), route,
+                )
+        # Manifest gate (final): a chosen route must name a registered
+        # transport, else the stage is not addressed.
+        if not route or self.registry.route_for(route) is None:
+            log.warning(
+                "stage for recipient %r not routable: its route's transport "
+                "is not registered — drop a registry/<transport>.yaml "
+                "manifest to register it",
+                recipient.id,
+            )
+            return None
+        return recipient, route
 
     def _correlation_scope(
-        self, peer: Peer | _InboxScope, envelope: dict[str, Any]
+        self, drain_scope: str | None, envelope: dict[str, Any]
     ) -> str:
-        """Resolve the peer scope a reply may complete a correlation for.
+        """Resolve the scope a reply may complete a correlation for.
 
-        Per-peer inbox context (``<peer>/inbox/`` — the poll/transport
-        path): the scope is the peer id taken from the directory.
+        Per-recipient inbox context (legacy ``<recipient>/inbox/`` drain):
+        the scope is the recipient id taken from the directory.
 
-        Listener messages (``_self`` inbox — ``POST /fed/v1/inbox``): the
-        listener cannot attribute a bearer token to a peer (F-03, out of
-        scope), so the sender is resolved from the envelope's
+        Listener messages (``_self`` inbox — ``POST /fed/v1/inbox``) and
+        shared-transport inboxes: the channel cannot attribute a sender by
+        itself, so the sender is resolved from the envelope's
         ``_origin.peer`` provenance. A forged ``_origin`` can only complete
-        a stage that was *genuinely forwarded to the named peer* — the
+        a stage that was *genuinely forwarded to the named recipient* — the
         (scope, ``remote_task_id``) pair must exist in the recorded
         correlation map and the ``task_id`` is taken from that map, never
-        from the envelope. Stages forwarded to third peers cannot be
-        completed by a sender merely naming them without their correlation
-        existing (F-02). Residual risk: a listener-authenticated sender
-        naming another peer's id can complete that peer's stages — the same
-        trust level any accepted token already grants at the listener (F-03).
+        from the envelope (F-02).
         """
-        if peer.id == _SELF_REMOTE:
+        if not drain_scope or drain_scope == _SELF_REMOTE:
             return str((envelope.get("_origin") or {}).get("peer") or "")
-        return peer.id
+        return drain_scope
 
-    def _build_forward_envelope(self, stage: dict[str, Any], peer: Peer) -> dict[str, Any]:
+    def _build_forward_envelope(self, stage: dict[str, Any]) -> dict[str, Any]:
         """Build a plaintext forward envelope for a claimed stage.
 
         ``remote_task_id`` carries OUR ``stage_id`` so the remote's reply can
@@ -422,37 +444,58 @@ class FederationDaemon:
             },
         }
 
-    def _write_forward_file(self, peer: Peer, stage: dict[str, Any]) -> str | None:
-        """Write a forward envelope to the peer's outbox. Returns message_id.
+    def _write_forward_file(
+        self, recipient: Recipient, route: str, stage: dict[str, Any]
+    ) -> str | None:
+        """Write a forward envelope into the route's transport outbox.
 
-        Records the stage_id→task_id correlation for the reply path and
-        registers a :class:`Lifecycle` for the new message (state
-        ``CREATED`` → ``QUEUED``). Returns ``None`` if the stage is
-        unroutable.
+        Returns ``message_id``, or ``None`` if the route is not backed by a
+        registered transport (manifest gate). Raises
+        :class:`~federation.errors.TaskTooLargeForRoute` when the stage
+        exceeds the transport manifest's ``max_task_bytes`` — the caller
+        treats that as **terminal** (the stage is dropped, never re-queued).
 
         T-103: when an index is wired, the outbox file is written to the
-        hash-partitioned path ``outbox/<SHA256(message_id)[:2]>/<id>.json``
-        and a metadata row is inserted into the index.
+        hash-partitioned path
+        ``<root>/outbox/<transport>/<SHA256(message_id)[:2]>/<id>.json``
+        and a metadata row is inserted into the index (attributed to the
+        recipient scope).
         """
-        peer_obj = peer
-        inbox, outbox = ensure_federation_dirs(peer_obj.id)
-        envelope = self._build_forward_envelope(stage, peer_obj)
+        manifest = self.registry.route_for(route)
+        if manifest is None:
+            log.warning(
+                "route %r has no registered transport — stage not written", route
+            )
+            return None
+        _t_inbox, outbox = transport_dirs(manifest.name)[:2]
+        if not outbox.is_dir():
+            # The manifest exists but the tree was removed out-of-band — the
+            # registry owns directory creation; refuse rather than recreate.
+            log.error(
+                "transport %r is registered but its outbox directory is "
+                "missing — re-register the transport to recreate it",
+                manifest.name,
+            )
+            return None
+        envelope = self._build_forward_envelope(stage)
+        # T-118: the resolved route is THE address of this message. When the
+        # stage payload carried no explicit route, the envelope still names
+        # the chosen one (from the recipient's routes).
+        envelope["route"] = route
         message_id = envelope["message_id"]
         stage_id = envelope["_origin"]["stage_id"]
         task_id = envelope["_origin"]["task_id"]
-        # T-109: enforce the transport's declared task-size limit BEFORE the
-        # write. Metric = serialized plaintext payload (decision D-09). An
-        # empty route or an unregistered one imposes no limit (back-compat
-        # with all legacy stages).
-        route = str(envelope.get("route") or "")
-        if route:
-            limit = self.registry.max_task_bytes(route)
-            if limit is not None:
-                size = len(json.dumps(
-                    envelope.get("payload") or {}, sort_keys=True
-                ).encode("utf-8"))
-                if size > limit:
-                    raise TaskTooLargeForRoute(route, size, limit)
+        # T-109 (re-confirmed by T-118): enforce the transport's declared
+        # task-size limit BEFORE the task is routed. The ceiling is a
+        # manifest property — never the crypto layer's. Metric = serialized
+        # plaintext payload (decision D-09).
+        limit = manifest.max_task_bytes
+        if limit is not None:
+            size = len(json.dumps(
+                envelope.get("payload") or {}, sort_keys=True
+            ).encode("utf-8"))
+            if size > limit:
+                raise TaskTooLargeForRoute(route, size, limit)
         dest = self._outbox_path(outbox, message_id)
         atomic_write_json(dest, envelope)
         # Register + advance the lifecycle tracker.
@@ -462,7 +505,8 @@ class FederationDaemon:
             emit_event(
                 "MESSAGE_CREATED",
                 message_id=message_id,
-                peer=peer_obj.id,
+                recipient=recipient.id,
+                route=route,
                 capability=envelope["capability"],
                 stage=stage_id,
             )
@@ -483,7 +527,7 @@ class FederationDaemon:
                     message_id,
                     state=MessageState.QUEUED,
                     type=envelope.get("type"),
-                    remote=peer_obj.id,
+                    remote=recipient.id,
                     capability=envelope.get("capability"),
                     remote_task_id=envelope.get("remote_task_id"),
                     schema_hash=envelope.get("schema_hash"),
@@ -502,22 +546,22 @@ class FederationDaemon:
                     task_id=task_id,
                     stage_id=stage_id,
                     remote_task_id=str(envelope.get("remote_task_id") or stage_id),
-                    remote=peer_obj.id,
+                    remote=recipient.id,
                 )
             except Exception as exc:  # noqa: BLE001 — index must not break the forward
                 log.warning("index set_correlation failed for %s: %s", message_id, exc)
         # Record correlation so the reply can complete our stage.
         if stage_id:
             with self._lock:
-                self._forwarded_stages.setdefault(peer_obj.id, {})[
+                self._forwarded_stages.setdefault(recipient.id, {})[
                     stage_id
                 ] = task_id
                 self._in_flight[FEDERATION_CAP] = (
                     self._in_flight.get(FEDERATION_CAP, 0) + 1
                 )
         log.info(
-            "MESSAGE_CREATED message_id=%s peer=%s capability=%s stage=%s",
-            message_id, peer_obj.id, envelope["capability"], stage_id,
+            "MESSAGE_CREATED message_id=%s recipient=%s route=%s capability=%s stage=%s",
+            message_id, recipient.id, route, envelope["capability"], stage_id,
         )
         return message_id
 
@@ -534,7 +578,7 @@ class FederationDaemon:
         return outbox / f"{message_id}.json"
 
     def _claim_and_forward(self, capability: str) -> None:
-        """Claim one stage for ``capability`` and forward it to a peer's outbox.
+        """Claim one stage for ``capability`` and route it to a recipient.
 
         Pure-ish (only touches the relay client + filesystem); safe to call
         from a test without threads. On a 204 (``claim`` returns ``None``) it
@@ -568,47 +612,49 @@ class FederationDaemon:
                 capability,
             )
             return
-        peer = self._peer_for_stage(stage)
-        if peer is None:
+        resolved = self._route_for_stage(stage)
+        if resolved is None:
             log.warning(
-                "claimed stage %s for %s but no routable peer — leaving claimed",
+                "claimed stage %s for %s but no routable recipient — leaving claimed",
                 stage.get("stage_id"), capability,
             )
             # We consumed a fair-use slot for nothing — release it.
             if policy is not None:
                 policy.release()
             return
+        recipient, route = resolved
         try:
-            message_id = self._write_forward_file(peer, stage)
+            message_id = self._write_forward_file(recipient, route, stage)
         except TaskTooLargeForRoute as exc:
-            # T-109 (D-08): the stage is dropped (terminal) — the claim
-            # thread must NOT die, and the oversize stage is not re-queued
-            # (retrying the same payload cannot succeed). ``None`` falls
-            # into the branch below, which releases the fair-use slot.
+            # T-118 (T-109 D-08): the stage is dropped (terminal) — the
+            # claim thread must NOT die, and the oversize stage is not
+            # re-queued (retrying the same payload cannot succeed).
             log.error("task too large for route — dropping (terminal): %s", exc)
+            message_id = None
+        except OSError as exc:
+            # I/O failure (full disk, vanished transport dir) — the stage
+            # stays claimed; the scheduler may hand it out again later.
+            log.error("forward write failed for route %s: %s", route, exc)
             message_id = None
         if message_id is not None:
             self.tasks_forwarded += 1
             log.info(
-                "forwarded stage %s → peer %s (message_id=%s)",
-                stage.get("stage_id"), peer.id, message_id,
+                "forwarded stage %s → recipient %s via route %s (message_id=%s)",
+                stage.get("stage_id"), recipient.id, route, message_id,
             )
         else:
             # Forward failed (unroutable mid-write) — release the slot.
             if policy is not None:
                 policy.release()
 
-    def _decrypt_inbox_file(
-        self, peer: Peer | _InboxScope, raw: dict[str, Any]
-    ) -> dict[str, Any] | None:
+    def _decrypt_inbox_file(self, scope: str, raw: dict[str, Any]) -> dict[str, Any] | None:
         """Decrypt an inbox file body if it is a ciphertext envelope.
 
         The listener writes plaintext envelopes to disk (after decrypting
         inbound POSTs), so in the normal path this is a no-op. However, a
-        daemon may also pick up files placed by other means (e.g. an
-        email transport drops a ciphertext envelope). When a Crypto is
-        configured for the peer and the file looks like a ciphertext
-        envelope (``ciphertext`` + ``nonce``), decrypt it here.
+        daemon may also pick up files placed by other means (e.g. a mail
+        transport drops a ciphertext envelope). When a Crypto is
+        configured for the scope (sender or recipient), decrypt it here.
 
         Returns the plaintext envelope dict, or ``None`` on decrypt
         failure (the caller skips the file). When the body is already
@@ -618,24 +664,24 @@ class FederationDaemon:
             return None
         if "ciphertext" not in raw or "nonce" not in raw:
             return raw  # plaintext path
-        crypto = self._cryptos.get(peer.id)
+        crypto = self._cryptos.get(scope)
         if crypto is None:
-            # File looks encrypted but we have no key for this peer — skip.
+            # File looks encrypted but we have no key for this scope — skip.
             log.warning(
-                "inbox file is ciphertext but no crypto for peer %s — skipping",
-                peer.id,
+                "inbox file is ciphertext but no crypto for scope %s — skipping",
+                scope or "-",
             )
             return None
         try:
             inner, header = envelope_open(crypto, raw)
         except CryptoError as e:
-            log.error("inbox decrypt failed for peer %s: %s", peer.id, e)
+            log.error("inbox decrypt failed for scope %s: %s", scope, e)
             return None
         emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
         return inner
 
     def _process_inbox_file(
-        self, peer: Peer | _InboxScope, path: Path
+        self, drain_scope: str | None, path: Path
     ) -> str | None:
         """Process a single inbox file. Returns the action taken or ``None``.
 
@@ -643,17 +689,20 @@ class FederationDaemon:
         (reply → complete our stage), ``"duplicate"`` (replay),
         ``"skipped"``. Removes the file once processed.
 
+        ``drain_scope`` is the attribute the channel gives us: the recipient
+        id for the legacy per-recipient dirs, ``"_self"`` for the listener
+        inbox, ``None`` for a shared transport inbox. The correlation scope
+        is resolved per message via :meth:`_correlation_scope`.
+
         T-102: replay dedupe uses the TTL-pruned :class:`ReplayGuard`.
         Encrypted inbox files are decrypted via :meth:`_decrypt_inbox_file`
-        when a Crypto is configured for the peer.
-
-        ``peer`` may also be the listener's own ``_self`` scope (F-01);
-        reply correlations resolve against :meth:`_correlation_scope`.
+        when a Crypto is configured for the resolved scope.
         """
         raw = _read_json(path)
         if raw is None:
             return "skipped"
-        envelope = self._decrypt_inbox_file(peer, raw)
+        scope = self._correlation_scope(drain_scope, raw if isinstance(raw, dict) else {})
+        envelope = self._decrypt_inbox_file(scope, raw)
         if envelope is None:
             try:
                 path.unlink()
@@ -678,10 +727,9 @@ class FederationDaemon:
         etype = str(envelope.get("type") or "")
         capability = str(envelope.get("capability") or "")
         payload = envelope.get("payload") or {}
-        # F-02: the peer scope correlations are resolved against. For the
-        # listener's ``_self`` inbox this is the envelope's ``_origin.peer``
-        # provenance (see :meth:`_correlation_scope`).
-        scope = self._correlation_scope(peer, envelope)
+        # F-02: the scope correlations are resolved against (see
+        # :meth:`_correlation_scope`).
+        resolved_scope = scope
 
         # T-103: index the incoming message (receiver side). ``mark_processed``
         # is set after the action succeeds; here we insert the metadata row.
@@ -696,7 +744,7 @@ class FederationDaemon:
                     message_id,
                     state=MessageState.CREATED,
                     type=etype or None,
-                    remote=scope or peer.id,
+                    remote=resolved_scope or drain_scope or "",
                     capability=capability or None,
                     remote_task_id=(
                         str(envelope.get("remote_task_id") or "")
@@ -756,7 +804,7 @@ class FederationDaemon:
                 action = "skipped"
             else:
                 # F-02: resolve the correlation durably (index = source of
-                # truth, RAM = cache), SCOPED to the reply's peer. Index
+                # truth, RAM = cache), SCOPED to the reply's sender. Index
                 # lookup FIRST (read-only), then the RAM pop (only when a
                 # scope is known) — keeps the status file's
                 # ``pending_replies`` counter accurate (decision D-07).
@@ -764,11 +812,11 @@ class FederationDaemon:
                 # sender cannot be attributed must not consume any recorded
                 # correlation.
                 task_id = ""
-                if scope:
+                if resolved_scope:
                     if self.index is not None:
                         try:
                             corr = self.index.resolve_correlation(
-                                remote_task_id, remote=scope
+                                remote_task_id, remote=resolved_scope
                             )
                             if corr is not None:
                                 task_id = str(corr.get("task_id") or "")
@@ -778,18 +826,18 @@ class FederationDaemon:
                                 remote_task_id, exc,
                             )
                     with self._lock:
-                        scope_map = self._forwarded_stages.get(scope)
+                        scope_map = self._forwarded_stages.get(resolved_scope)
                         if scope_map is not None:
                             ram_task_id = scope_map.pop(remote_task_id, "")
                             if not scope_map:
-                                del self._forwarded_stages[scope]
+                                del self._forwarded_stages[resolved_scope]
                             if not task_id:
                                 task_id = ram_task_id
                 if not task_id:
                     log.warning(
                         "reply message_id=%s remote_task_id=%s scope=%s "
                         "not in correlation map",
-                        message_id, remote_task_id, scope or "-",
+                        message_id, remote_task_id, resolved_scope or "-",
                     )
                     action = "skipped"
                 else:
@@ -806,7 +854,7 @@ class FederationDaemon:
                         log.info(
                             "MESSAGE_COMPLETED message_id=%s stage=%s task=%s "
                             "scope=%s",
-                            message_id, remote_task_id, task_id, scope,
+                            message_id, remote_task_id, task_id, resolved_scope,
                         )
                         # T-102: advance the forward message's lifecycle
                         # to COMPLETED (the reply correlates via
@@ -829,11 +877,11 @@ class FederationDaemon:
                         if self.index is not None:
                             try:
                                 self.index.delete_correlation(
-                                    remote_task_id, remote=scope
+                                    remote_task_id, remote=resolved_scope
                                 )  # D-06 — best-effort cleanup
                                 self.index.mark_processed(message_id)
                                 fwd_row = self.index.get_by_remote_task_id(
-                                    remote_task_id, remote=scope
+                                    remote_task_id, remote=resolved_scope
                                 )
                                 if fwd_row is not None:
                                     self.index.update_state(
@@ -845,7 +893,7 @@ class FederationDaemon:
                         # Put it back so a later retry can complete.
                         with self._lock:
                             self._forwarded_stages.setdefault(
-                                scope, {}
+                                resolved_scope, {}
                             )[remote_task_id] = task_id
                             self._in_flight[FEDERATION_CAP] = (
                                 self._in_flight.get(FEDERATION_CAP, 0) + 1
@@ -870,92 +918,126 @@ class FederationDaemon:
             log.warning("could not remove processed inbox file %s: %s", path, exc)
         return action
 
-    def _process_inbox(self, peer: Peer) -> int:
-        """Drain one peer's inbox. Returns the number of files processed.
-
-        T-103: scans recursively so both the legacy flat layout and the
-        hash-partitioned layout (``inbox/<xx>/<message_id>.json``) are
-        drained.
-        """
-        inbox, _ = remote_dirs(peer.id)
-        if not inbox.is_dir():
-            return 0
+    def _process_recurse(self, inbox: Path, drain_scope: str | None) -> int:
+        """Drain all ``*.json`` files under ``inbox`` (flat + partitioned)."""
         count = 0
         for f in sorted(inbox.rglob("*.json")):
             if not f.is_file() or f.name.startswith("."):
                 continue
-            self._process_inbox_file(peer, f)
+            self._process_inbox_file(drain_scope, f)
             count += 1
         return count
+
+    def _process_transport_inbox(self, transport_name: str) -> int:
+        """Drain one registered transport's inbox (``inbox/<transport>/``).
+
+        The channel is shared — the sender attribution comes from each
+        envelope's ``_origin.peer`` provenance.
+        """
+        inbox, _ = transport_dirs(transport_name)[:2]
+        if not inbox.is_dir():
+            return 0
+        return self._process_recurse(inbox, None)
+
+    def _process_legacy_recipient_inbox(self, recipient_id: str) -> int:
+        """Drain a pre-migration per-recipient inbox (dual-read continuity).
+
+        Old daemons wrote replies into ``federation/<recipient>/inbox/``;
+        in-flight files there are still consumed under their directory
+        scope so a mid-migration restart loses nothing.
+        """
+        inbox, _ = remote_dirs(recipient_id)
+        if not inbox.is_dir():
+            return 0
+        return self._process_recurse(inbox, recipient_id)
 
     def _process_self_inbox(self) -> int:
         """Drain the listener's own inbox (F-01): ``federation/_self/inbox``.
 
         The listener writes every validated ``POST /fed/v1/inbox`` body to
-        ``_self/inbox`` — outside every per-peer remote dir. Without this
-        drain the messages are dead-lettered on disk (review 2026-12-12
-        F-01). Processing semantics match the per-peer drain (replay guard,
+        ``_self/inbox`` — outside every transport tree. Processing
+        semantics match the transport drains (replay guard,
         decrypt-if-ciphertext, index insert, unlink after processing); the
         reply correlation scope is resolved per message from the envelope's
-        ``_origin.peer`` provenance (:meth:`_correlation_scope`). Runs the
-        same archive/prune sweep as a peer sync (``_archive_terminal``).
+        ``_origin.peer`` provenance. Runs the same archive/prune sweep as a
+        sync cycle (``_archive_terminal``).
         """
         inbox, _ = ensure_federation_dirs(_SELF_REMOTE)
-        count = 0
-        for f in sorted(inbox.rglob("*.json")):
-            if not f.is_file() or f.name.startswith("."):
-                continue
-            self._process_inbox_file(_SELF_SCOPE, f)
-            count += 1
+        count = self._process_recurse(inbox, _SELF_REMOTE)
         if self.index is not None:
             try:
-                self._archive_terminal(_SELF_SCOPE)
+                self._archive_terminal(_SELF_REMOTE)
             except Exception as exc:  # noqa: BLE001 — a sweep must not kill the drain
                 log.warning("self-inbox archive sweep failed: %s", exc)
         return count
 
-    def _get_transport(self, peer: Peer) -> TransportLike | None:
-        """Lazily build + connect a transport for a peer (cached).
+    # ------------------------------------------------------------------ #
+    # Transports (sync cycle)
+    # ------------------------------------------------------------------ #
 
-        Also builds (and caches) the per-peer :class:`Crypto` via
-        ``crypto_factory`` (T-101) and attaches it + the lifecycle
-        registry + retry policy to the transport (T-102) so the
-        transport's ACK/retry handler can advance state.
+    def _get_transport(self, manifest: TransportManifest) -> TransportLike | None:
+        """Lazily build + cache the wrapper for a registered transport.
+
+        Also wires (mirroring T-102/T-103 attribute wiring):
+
+        * ``route_config`` — ``{route: (target, token)}`` for per-route
+          wrapper config (T-118: the HTTP wrapper reads the endpoint from
+          the route's recipient segment and the bearer token from the
+          owning recipient's ``http_token``);
+        * ``route_cryptos`` — ``{route: Crypto}`` for per-route sealing
+          (the crypto belongs to the recipient, not the transport);
+        * ``crypto`` (legacy single-instance attribute) — the first crypto
+          built for this transport's routes;
+        * ``registry`` / ``retry_policy`` / ``index`` (T-102/T-103).
         """
-        if peer.id in self._transports:
-            return self._transports[peer.id]
+        name = manifest.name
+        if name in self._transports:
+            return self._transports[name]
         if self.transport_factory is None:
             return None
         try:
-            t = self.transport_factory(peer)
+            t = self.transport_factory(manifest)
         except Exception as exc:  # noqa: BLE001
-            log.warning("transport for peer %s failed to connect: %s", peer.id, exc)
+            log.warning("transport %r failed to build: %s", name, exc)
             return None
-        # T-101: build + attach the per-peer Crypto (if a factory is set).
-        if peer.id not in self._cryptos:
-            if self.crypto_factory is not None:
+        route_config: dict[str, tuple[str, str]] = {}
+        route_cryptos: dict[str, Crypto] = {}
+        fallback_crypto: Crypto | None = None
+        for recipient in self.fed_config.recipients:
+            if recipient.id not in self._cryptos and self.crypto_factory is not None:
                 try:
-                    self._cryptos[peer.id] = self.crypto_factory(peer)
+                    self._cryptos[recipient.id] = self.crypto_factory(recipient)
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("crypto for peer %s failed: %s", peer.id, exc)
-                    self._cryptos[peer.id] = None
-            else:
-                self._cryptos[peer.id] = None
-        # Wire T-102 lifecycle into the transport (if it supports it).
-        crypto = self._cryptos.get(peer.id)
+                    self._cryptos[recipient.id] = None
+            for route in recipient.routes:
+                try:
+                    parsed = parse_route(route)
+                except RouteError:
+                    continue
+                if parsed.transport != name:
+                    continue
+                if recipient.http_token:
+                    route_config[route] = (parsed.recipient, recipient.http_token)
+                crypto = self._cryptos.get(recipient.id)
+                if crypto is not None:
+                    route_cryptos[route] = crypto
+                    if fallback_crypto is None:
+                        fallback_crypto = crypto
         for attr, value in (
-            ("crypto", crypto),
+            ("crypto", fallback_crypto),
+            ("route_config", route_config or None),
+            ("route_cryptos", route_cryptos or None),
             ("registry", self.lifecycle),
             ("retry_policy", self.retry_policy),
             ("index", self.index),  # T-103: transport mirrors state in the index
         ):
             if hasattr(t, attr):
                 setattr(t, attr, value)
-        self._transports[peer.id] = t
+        self._transports[name] = t
         return t
 
-    def _sync_one_peer(self, peer: Peer) -> dict[str, list[str]]:
-        """Run one sync cycle for a peer: outbox → inbox → cleanup.
+    def _sync_one_transport(self, manifest: TransportManifest) -> dict[str, list[str]]:
+        """Run one sync cycle for a registered transport: outbox → inbox.
 
         Returns ``{"sent": [...], "received": [...]}``. T-102: the
         transport drives the ACK/retry lifecycle internally; here we
@@ -964,14 +1046,10 @@ class FederationDaemon:
         ``PENDING_REMOTE_RESPONSE``.
 
         T-103: when an index is wired, mirror the SENT state into the index
-        for accepted sends and run an aggressive archive+prune sweep for
-        terminal-state messages of this peer (move payload files to
-        ``archive/`` and reap the metadata rows).
+        for accepted sends.
         """
-        inbox, outbox = remote_dirs(peer.id)
-        outbox.mkdir(parents=True, exist_ok=True)
-        inbox.mkdir(parents=True, exist_ok=True)
-        transport = self._get_transport(peer)
+        inbox, outbox = transport_dirs(manifest.name)[:2]
+        transport = self._get_transport(manifest)
         if transport is None:
             return {"sent": [], "received": []}
         sent = transport.sync_outbox(outbox)
@@ -996,41 +1074,47 @@ class FederationDaemon:
                         self.index.update_state(mid, MessageState.SENT)
                 except Exception as exc:  # noqa: BLE001
                     log.debug("index SENT mirror %s: %s", mid, exc)
-        # T-103: aggressive cleanup/archival of terminal-state messages.
-        if self.index is not None:
-            self._archive_terminal(peer)
         return {"sent": list(sent), "received": list(received)}
 
-    def _archive_terminal(self, peer: Peer | _InboxScope) -> int:
+    def _archive_terminal(self, scope: str) -> int:
         """Archive payload files for terminal-state messages + prune TTL.
 
-        For each terminal-state row in the index for this peer: move the
-        payload file (outbox for forwards we sent, inbox for messages we
-        received) to ``archive/`` (flat), then let ``prune_ttl`` reap the
-        metadata rows. Returns the number of payloads archived.
+        For each terminal-state row in the index for this scope: move the
+        payload file to ``archive/`` (flat), then let ``prune_ttl`` reap
+        the metadata rows. The search space covers the per-transport
+        message trees (post-T-118) and the legacy per-recipient dirs
+        (pre-migration in-flight leftovers). Returns the number of
+        payloads archived.
 
         Aggressive cleanup per the master plan: a message that has reached
         ARCHIVED/FAILED/EXPIRED/REJECTED has no live work; its payload file
-        is dead weight and is moved out of inbox/outbox immediately.
+        is dead weight and is moved out of the message dirs immediately.
         """
         if self.index is None:
             return 0
         archived = 0
         try:
-            rows = self.index.terminal_messages(remote=peer.id)
+            rows = self.index.terminal_messages(remote=scope)
         except Exception as exc:  # noqa: BLE001
             log.warning("index terminal_messages failed: %s", exc)
             return 0
-        archive = _archive_dir(peer.id)
-        inbox, outbox = remote_dirs(peer.id)
+        archive = _archive_dir(scope)
+        search_outbox: list[Path] = [remote_dirs(scope)[1]]
+        search_inbox: list[Path] = [remote_dirs(scope)[0]]
+        for name in self.registry.transports:
+            t_inbox, t_outbox = transport_dirs(name)[:2]
+            search_outbox.append(t_outbox)
+            search_inbox.append(t_inbox)
         for row in rows:
             mid = row["message_id"]
-            # Outbox file (we sent it) — partitioned layout.
-            if MetadataIndex.archive_payload(outbox, mid, archive):
-                archived += 1
-            # Inbox file (we received it) — partitioned layout.
-            if MetadataIndex.archive_payload(inbox, mid, archive):
-                archived += 1
+            for dir_ in search_outbox:
+                if MetadataIndex.archive_payload(dir_, mid, archive):
+                    archived += 1
+                    break
+            for dir_ in search_inbox:
+                if MetadataIndex.archive_payload(dir_, mid, archive):
+                    archived += 1
+                    break
         # Reap terminal + processed rows older than the TTL. A long TTL
         # (default 7d) keeps forensic history; the sweep above already
         # moved files, so the prune only removes metadata rows.
@@ -1039,6 +1123,17 @@ class FederationDaemon:
         except Exception as exc:  # noqa: BLE001
             log.debug("index prune_ttl failed: %s", exc)
         return archived
+
+    def _archive_terminal_all(self) -> None:
+        """Sweep archive for every remote scope (recipients + ``_self``)."""
+        if self.index is None:
+            return
+        scopes = [r.id for r in self.fed_config.recipients] + [_SELF_REMOTE]
+        for scope in scopes:
+            try:
+                self._archive_terminal(scope)
+            except Exception as exc:  # noqa: BLE001 — a sweep must not kill the loop
+                log.warning("archive sweep for %s failed: %s", scope, exc)
 
     # ------------------------------------------------------------------ #
     # Status
@@ -1059,7 +1154,10 @@ class FederationDaemon:
             "last_heartbeat": _utcnow_str(),
             "heartbeat_status": self.last_heartbeat_status,
             "forward_caps": list(self.forward_caps),
-            "peers": [p.id for p in self.fed_config.peers],
+            # T-118: the addressed parties are recipients (peer list retired)
+            "recipients": [r.id for r in self.fed_config.recipients],
+            # T-118: registered transports (manifest presence)
+            "transports": sorted(self.registry.transports),
             "in_flight": dict(self._in_flight),
             "tasks_forwarded": self.tasks_forwarded,
             "tasks_submitted": self.tasks_submitted,
@@ -1153,7 +1251,7 @@ class FederationDaemon:
         if self.index is None:
             return mem
         # Index-backed: count in-flight messages per capability across all
-        # peers, plus the synthetic federation aggregate.
+        # scopes, plus the synthetic federation aggregate.
         try:
             caps = set(self.forward_caps) | {c for c in mem if c != FEDERATION_CAP}
             out: dict[str, int] = {FEDERATION_CAP: 0}
@@ -1170,7 +1268,7 @@ class FederationDaemon:
             return mem
 
     def _claim_loop(self) -> None:
-        """Thread 2: claim stages for approved caps → forward to outbox."""
+        """Thread 2: claim stages for approved caps → route → transport outbox."""
         while not self._stop_event.is_set():
             for cap in list(self.forward_caps):
                 if self._stop_event.is_set():
@@ -1179,42 +1277,54 @@ class FederationDaemon:
             self._sleep(self.claim_interval)
 
     def _sync_loop(self) -> None:
-        """Thread 3: per-peer sync cycle (outbox → inbox)."""
+        """Thread 3: reconcile the registry, then a sync cycle per transport."""
         while not self._stop_event.is_set():
             # T-109: pick up newly registered (or removed) transports — once
-            # per sync cycle, BEFORE the per-peer loop. A bad manifest must
+            # per sync cycle, before the sweep. A bad manifest must
             # not kill the loop.
             try:
                 self.registry.reconcile()
             except Exception as exc:  # noqa: BLE001 — a bad manifest must not kill the loop
                 log.warning("registry reconcile failed: %s", exc)
-            for peer in self.fed_config.peers:
+            for name, manifest in list(self.registry.transports.items()):
                 if self._stop_event.is_set():
                     break
                 try:
-                    self._sync_one_peer(peer)
+                    self._sync_one_transport(manifest)
                 except Exception as exc:  # noqa: BLE001
-                    log.error("sync cycle for %s failed: %s", peer.id, exc)
+                    log.error("sync cycle for transport %s failed: %s", name, exc)
+            self._archive_terminal_all()
             self._sleep(self.sync_interval)
 
     def _inbox_loop(self) -> None:
-        """Thread 4: drain each peer's inbox (forward→submit, reply→complete).
+        """Thread 4: drain the ``_self`` inbox + every transport's inbox.
 
         F-01: the listener's ``_self`` inbox (HTTP-received messages) is
-        drained first, every cycle — it is not part of any peer's dirs.
+        drained first, every cycle — it is not part of any transport tree.
+        Legacy per-recipient dirs (pre-migration files) are drained last.
         """
         while not self._stop_event.is_set():
             try:
                 self._process_self_inbox()
             except Exception as exc:  # noqa: BLE001 — a bad message must not kill the drain
                 log.error("inbox processing for %s failed: %s", _SELF_REMOTE, exc)
-            for peer in self.fed_config.peers:
+            for name in list(self.registry.transports):
                 if self._stop_event.is_set():
                     break
                 try:
-                    self._process_inbox(peer)
+                    self._process_transport_inbox(name)
                 except Exception as exc:  # noqa: BLE001
-                    log.error("inbox processing for %s failed: %s", peer.id, exc)
+                    log.error("inbox processing for transport %s failed: %s", name, exc)
+            for recipient in self.fed_config.recipients:
+                if self._stop_event.is_set():
+                    break
+                try:
+                    self._process_legacy_recipient_inbox(recipient.id)
+                except Exception as exc:  # noqa: BLE001
+                    log.error(
+                        "legacy inbox processing for %s failed: %s",
+                        recipient.id, exc,
+                    )
             self._sleep(self.inbox_interval)
 
     # ------------------------------------------------------------------ #
@@ -1248,13 +1358,21 @@ class FederationDaemon:
         """Start the four threads and block until shutdown."""
         self._install_signal_handlers()
         log.info(
-            "federation-daemon starting (node=%s base_url=%s peers=%s forward_caps=%s)",
+            "federation-daemon starting (node=%s base_url=%s recipients=%s "
+            "transports=%s forward_caps=%s)",
             self.client.meta.get("node_id"),
             getattr(self.client, "base_url", ""),
-            [p.id for p in self.fed_config.peers],
+            [r.id for r in self.fed_config.recipients],
+            sorted(self.registry.transports),
             self.forward_caps,
         )
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        # T-118: reconcile before the threads start so the manifest gate and
+        # the transport directories are consistent from stage one.
+        try:
+            self.registry.reconcile()
+        except Exception as exc:  # noqa: BLE001 — a bad manifest must not kill the start
+            log.warning("startup registry reconcile failed: %s", exc)
         self._write_status()
 
         for name, target in (
@@ -1333,7 +1451,7 @@ def _default_forward_caps(fed_config: NodeConfig) -> list[str]:
 
     The ``federation.forward_caps`` list in node.yaml is the explicit source;
     falling back to the capability names of the local ``offer`` (the caps
-    this node bridges to peers). Tests pass an explicit list directly.
+    this node bridges to recipients). Tests pass an explicit list directly.
     """
     # ``load_node_config_from_dict`` does not currently parse ``forward_caps``;
     # read it from the offer capability names as a sensible default.
@@ -1346,13 +1464,24 @@ def _default_forward_caps(fed_config: NodeConfig) -> list[str]:
 
 
 def _build_transport_factory(cfg: dict[str, Any]) -> TransportFactory:
-    """Build a real transport factory (HttpTransport) from relay cfg."""
+    """Build the real transport factory from relay cfg (T-118).
+
+    One wrapper per registered transport NAME. The HTTP wrapper is used in
+    its routed mode: it reads ``outbox/<transport>/`` and resolves the
+    endpoint + bearer token per file from the envelope's route (the daemon
+    wires ``route_config``/``route_cryptos`` onto the wrapper). No
+    ``connect()`` — nothing peer-shaped is needed.
+    """
     from federation.transports.http_transport import HttpTransport
 
-    def factory(peer: Peer) -> TransportLike:
-        t = HttpTransport(cfg)
-        t.connect(peer.endpoint, peer.token)
-        return t  # type: ignore[return-value]
+    def factory(manifest: TransportManifest) -> TransportLike:
+        if manifest.name == "http":
+            wrapper = HttpTransport(cfg)
+            return wrapper  # type: ignore[return-value]
+        raise LookupError(
+            f"no transport wrapper implemented for {manifest.name!r} "
+            "(drop a wrapper or register a implemented transport)"
+        )
 
     return factory
 
@@ -1373,9 +1502,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     fed_config = load_node_config(args.config)
-    if not fed_config.peers:
-        print("federation-daemon: no peers configured in node.yaml (federation.peers)",
-              file=sys.stderr)
+    if not fed_config.recipients:
+        print(
+            "federation-daemon: no recipients configured in node.yaml "
+            "(federation.recipients)",
+            file=sys.stderr,
+        )
         return 1
 
     forward_caps = _default_forward_caps(fed_config)
