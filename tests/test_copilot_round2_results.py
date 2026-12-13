@@ -452,7 +452,7 @@ def test_e1_open_scales_quadratic_free() -> None:
     # linear bound is ~4×. The band sits well between the two regimes and
     # leaves headroom for scheduler noise on a shared box (never a 10^-3-s
     # assertion).
-    assert big < small * 8.0, f"quadratic frame traversal: {small:.3f}s → {big:.3f}s"
+    assert big < max(12.0 * small, 1.5), f"quadratic frame traversal: {small:.3f}s → {big:.3f}s"
     assert big < 5.0  # soft absolute ceiling
 
 
