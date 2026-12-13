@@ -1109,7 +1109,11 @@ class MetadataIndex:
         return [self._pairing_row_to_dict(r) for r in rows]
 
     def pairings_by_fingerprint(
-        self, fingerprint: str, *, direction: str = "inbound"
+        self,
+        fingerprint: str,
+        *,
+        direction: str = "inbound",
+        require_attached: bool = True,
     ) -> list[dict[str, Any]]:
         """Pairing rows bound to one key fingerprint (F3 identity check).
 
@@ -1117,13 +1121,28 @@ class MetadataIndex:
         ``sign_fingerprint`` column (a v2 envelope's ``sender_fp`` is the
         fingerprint of the sender's Ed25519 verify key; a v1 channel's is
         the static identity key's). Inbound rows by default.
+
+        R3-1 (Copilot-Runde 3): the default view counts only **attached**
+        rows — a pending row (an unapproved hello registered under a NEW
+        cluster name, carrying the sender's own keys) and a denied row are
+        identity *requests*, never bindings: they must not attribute an
+        exchange to the cluster name they claim and must not complete a
+        correlation claim. The exchange attribution and the daemon's
+        correlation binding run on this default view. The explicit
+        ``require_attached=False`` escape hatch exists for callers that
+        must see the raw request rows (none today — the approval flow
+        reads requests via :meth:`pairings_by_state`).
         """
+        query = (
+            "SELECT * FROM pairings WHERE direction = ? "
+            "AND (fingerprint = ? OR sign_fingerprint = ?)"
+        )
+        args: list[Any] = [direction, fingerprint, fingerprint]
+        if require_attached:
+            query += " AND state = ?"
+            args.append("attached")
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM pairings WHERE direction = ? "
-                "AND (fingerprint = ? OR sign_fingerprint = ?)",
-                (direction, fingerprint, fingerprint),
-            ).fetchall()
+            rows = self._conn.execute(query, tuple(args)).fetchall()
         return [self._pairing_row_to_dict(r) for r in rows]
 
     def pairings_by_state(

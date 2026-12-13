@@ -217,6 +217,10 @@ class ExchangeManager:
         # capability catalog of a cluster it is NOT. No store write, no
         # dedupe pollution, one loud event.
         #
+        # R3-1 (Copilot-Runde 3): the binding view is ATTACHED-only — a
+        # pending row (an unapproved hello under a new cluster name) never
+        # attributes the catalog claim made on that name.
+        #
         # Legacy plaintext exchanges (no verified stamp — no seal exists)
         # keep the documented sender-supplied attribution: the weaker
         # pre-D1 mode, closed for every exchange that travels sealed.
