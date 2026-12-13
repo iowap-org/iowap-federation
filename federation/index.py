@@ -730,6 +730,33 @@ class MetadataIndex:
                     "ORDER BY received_at DESC, message_id ASC LIMIT 1",
                     (lookup_id,),
                 ).fetchone()
+        return self._result_row_to_dict(row)
+
+    def get_result_for_peer(
+        self, lookup_id: str, peer: str
+    ) -> dict[str, Any] | None:
+        """Peer-scoped :meth:`get_result` (F3 — the authenticated peer may
+        only poll results recorded on its own channel: the row's ``remote``
+        (the attribution the result message carried with it at arrival)
+        must match. The un-scoped lookup stays for the legacy shared mode).
+        """
+        if not lookup_id or not peer:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM results WHERE message_id = ? AND remote = ?",
+                (lookup_id, peer),
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM results WHERE remote_task_id = ? "
+                    "AND remote = ? "
+                    "ORDER BY received_at DESC, message_id ASC LIMIT 1",
+                    (lookup_id, peer),
+                ).fetchone()
+        return self._result_row_to_dict(row)
+
+    def _result_row_to_dict(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         try:
@@ -1016,6 +1043,24 @@ class MetadataIndex:
                 "SELECT * FROM pairings WHERE cluster_id = ? "
                 "ORDER BY created_at ASC",
                 (cluster_id,),
+            ).fetchall()
+        return [self._pairing_row_to_dict(r) for r in rows]
+
+    def pairings_by_fingerprint(
+        self, fingerprint: str, *, direction: str = "inbound"
+    ) -> list[dict[str, Any]]:
+        """Pairing rows bound to one key fingerprint (F3 identity check).
+
+        Matches the identity ``fingerprint`` **and** the T-252
+        ``sign_fingerprint`` column (a v2 envelope's ``sender_fp`` is the
+        fingerprint of the sender's Ed25519 verify key; a v1 channel's is
+        the static identity key's). Inbound rows by default.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pairings WHERE direction = ? "
+                "AND (fingerprint = ? OR sign_fingerprint = ?)",
+                (direction, fingerprint, fingerprint),
             ).fetchall()
         return [self._pairing_row_to_dict(r) for r in rows]
 

@@ -96,6 +96,39 @@ _MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 # the *oldest* backlog files: a bounded, rotating inbox.
 INBOX_MAX_FILES = 1000
 
+# F3 (security review 2026-12-13): bearer tokens carry a PEER attribution —
+# the accepted tokens map to the cluster they belong to so results/ack and
+# the pin check can scoping-check instead of trusting the shared channel.
+# Two "not really a peer" markers exist for the back-compatible surfaces:
+# the ``listener_token`` override (this node's own listener usage) and the
+# dual-read legacy peer tokens (identity unknowable) — auth stays valid,
+# attribution is None ⇒ legacy shared mode (behaviour of before, warned on
+# the results/ack surfaces).
+_LISTENER_PEER_ID = "__listener__"
+_LEGACY_PEER_ID = "__legacy__"
+
+
+def _accepted_token_peers(config: NodeConfig) -> dict[str, str]:
+    """Build the ``{token: peer_id}`` map from the config sources (F3).
+
+    ``Recipient.http_token`` of every configured recipient is the token
+    that recipient presents on our listener (symmetric pairing token) and
+    attributes to the recipient's cluster id. The explicit
+    ``listener_token`` override maps to the special ``__listener__`` mark,
+    the dual-read legacy peer tokens to ``__legacy__`` (identity unknown).
+    First mapping wins on a double-wired token (a recipient token that is
+    also the listener override stays attributable).
+    """
+    peers: dict[str, str] = {}
+    for recipient in config.recipients:
+        if recipient.http_token:
+            peers.setdefault(recipient.http_token, recipient.id)
+    for token in config.legacy_peer_tokens:
+        peers.setdefault(str(token), _LEGACY_PEER_ID)
+    if config.listener_token:
+        peers.setdefault(config.listener_token, _LISTENER_PEER_ID)
+    return peers
+
 
 def _validate_message_id(mid: str) -> None:
     """Reject a ``message_id`` that would escape its naming role.
@@ -199,7 +232,10 @@ def _rotate_inbox(inbox_dir: Path, max_files: int) -> int:
 
 
 def _task_pin_verdict(
-    index: MetadataIndex | None, envelope: Any
+    index: MetadataIndex | None,
+    envelope: Any,
+    *,
+    verified_sender_fp: str | None = None,
 ) -> str | None:
     """The T-117 import check on the task leg: compare against the pin.
 
@@ -209,6 +245,14 @@ def _task_pin_verdict(
     envelope. Everything that cannot name a pin (no index, no cluster, no
     capability, no fingerprint on either side) passes — the compare is
     read-only and stateless.
+
+    F3 identity leg: ``verified_sender_fp`` is the sender fingerprint the
+    decryption channel PROVED (the v1/v2 open path checked it against the
+    sender's own key) — the ``_origin.peer`` claim is unverifiable noise.
+    When the pairing store binds that fingerprint to real clusters, the
+    claim must be one of them (``"identity"`` verdict → 403
+    ``PAIRING_IDENTITY_MISMATCH``); a fingerprint without any binding or
+    an unverified plaintext channel keeps the legacy semantics.
     """
     if index is None or not isinstance(envelope, dict):
         return None
@@ -218,6 +262,12 @@ def _task_pin_verdict(
         return None
     peer = str((envelope.get("_origin") or {}).get("peer") or "")
     capability = str(envelope.get("capability") or "")
+    # F3: claim ≠ identity — the claim must carry the verified channel's
+    # fingerprint before the schema pin is even consulted.
+    if verified_sender_fp and peer and capability:
+        bound = index.pairings_by_fingerprint(verified_sender_fp)
+        if bound and peer not in {row["cluster_id"] for row in bound}:
+            return "identity"
     if not peer or not capability:
         return None
     return index.task_pin_check(
@@ -295,7 +345,7 @@ def create_listener_app(
     """
     app = FastAPI(title="IOWAP FedNode", version="0.1.0")
 
-    accepted = config.accepted_tokens()
+    accepted = _accepted_token_peers(config)
     if inbox_dir is None:
         inbox_dir = federation_root() / "_self" / "inbox"
     inbox_dir = Path(inbox_dir)
@@ -361,6 +411,21 @@ def create_listener_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="invalid or missing bearer token",
             )
+
+    def _auth_peer(authorization: str | None) -> str | None:
+        """F3: resolve the authenticated token to its peer id.
+
+        ``None`` ⇒ legacy shared mode (the token is the listener override,
+        a dual-read legacy token, or unattributable) — endpoint behaviour
+        falls back to the pre-F3 semantics.
+        """
+        tok = _bearer(authorization)
+        if not tok:
+            return None
+        peer = state["accepted_tokens"].get(tok)
+        if peer in (None, _LISTENER_PEER_ID, _LEGACY_PEER_ID):
+            return None
+        return peer
 
     def _extract_envelope(
         body: bytes,
@@ -490,6 +555,9 @@ def create_listener_app(
     @app.post("/fed/v1/inbox", status_code=status.HTTP_202_ACCEPTED)
     async def post_inbox(request: Request, authorization: str | None = Header(None)):
         _check_auth(authorization)
+        # F3: resolve the authenticated peer BEFORE any side effects — the
+        # index attribution and the identity checks rely on it.
+        peer = _auth_peer(authorization)
         body = await request.body()
         if not body:
             raise HTTPException(
@@ -548,8 +616,39 @@ def create_listener_app(
         # concept's step 3 demands; the pin lives in the same index). The
         # compare is READ-ONLY — only an applied exchange imports a form —
         # and it runs BEFORE the replay guard so a rejection never consumes
-        # the message's dedupe slot.
-        if _task_pin_verdict(state["index"], envelope) == "mismatch":
+        # the message's dedupe slot. F3: the verdict also carries the
+        # VERIFIED sender fingerprint (the decryption channel proved it);
+        # a forged ``_origin.peer`` claim against a bound fingerprint is an
+        # identity mismatch, refused with 403 before anything else.
+        verified_sender_fp = (
+            str(header.get("sender_fp")) if header and header.get("sender_fp") else None
+        )
+        verdict = _task_pin_verdict(
+            state["index"], envelope, verified_sender_fp=verified_sender_fp
+        )
+        if verdict == "identity":
+            log.error(
+                "PAIRING_IDENTITY_MISMATCH message_id=%s — the envelope's "
+                "_origin.peer claim does not match the sender fingerprint "
+                "the verified channel proved (claim≠identity)",
+                message_id,
+            )
+            emit_event(
+                "PAIRING_IDENTITY_MISMATCH",
+                message_id=message_id,
+                claimed=str((envelope.get("_origin") or {}).get("peer") or ""),
+            )
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={
+                    "status": "rejected",
+                    "message_id": message_id,
+                    "reason": "pairing-identity",
+                    "detail": "PAIRING_IDENTITY_MISMATCH: the _origin.peer "
+                    "claim does not match the verified sender identity",
+                },
+            )
+        if verdict == "mismatch":
             log.warning(
                 "SCHEMA_PIN_REJECTED message_id=%s — the task envelope's "
                 "schema_hash disagrees with the pinned form of the imported "
@@ -602,7 +701,11 @@ def create_listener_app(
                     message_id,
                     state=MessageState.ACKED,
                     type=envelope.get("type") if isinstance(envelope, dict) else None,
-                    remote=config.node_name,
+                    # F3: the ``remote`` slot is the SENDER — the peer the
+                    # bearer token (and the crypto channel) attributed,
+                    # never this node's own name. Empty when unattributable
+                    # (legacy shared mode).
+                    remote=peer or "",
                     capability=(
                         envelope.get("capability") if isinstance(envelope, dict) else None
                     ),
@@ -646,6 +749,8 @@ def create_listener_app(
         _check_auth(authorization)
         # F1: the id is a store lookup key — validate before any query.
         _validate_message_id(message_id)
+        # F3: an attributable peer polls results on ITS channel only.
+        peer = _auth_peer(authorization)
         # T-249: a result the daemon persisted (it arrived with no open
         # stage) is served here — by its own message_id, or, as the
         # originator's view, by the stage id it correlates on (the
@@ -654,12 +759,25 @@ def create_listener_app(
         # so instead of pretending the id is unknown.
         store: MetadataIndex | None = state.get("result_store") or state["index"]
         if store is not None:
-            row = store.get_result(message_id)
+            if peer is None:
+                log.warning(
+                    "RESULTS_POLL_UNATTRIBUTED id=%s — legacy shared mode "
+                    "(no peer binding for this token); serving unscoped",
+                    message_id,
+                )
+                row = store.get_result(message_id)
+            else:
+                row = store.get_result_for_peer(message_id, peer)
             if row is not None:
                 return JSONResponse(content=row)
             return JSONResponse(
                 status_code=status.HTTP_404_NOT_FOUND,
                 content={"detail": f"no result for {message_id}"},
+            )
+        if peer is None:
+            log.warning(
+                "RESULTS_POLL_UNATTRIBUTED id=%s — legacy shared mode "
+                "(no peer binding for this token)", message_id,
             )
         legacy = state["results"].get(message_id)
         if legacy is not None:
@@ -678,6 +796,14 @@ def create_listener_app(
     @app.post("/fed/v1/ack")
     async def post_ack(request: Request, authorization: str | None = Header(None)):
         _check_auth(authorization)
+        # F3: an attributable peer frees only ids on its own channel; the
+        # legacy shared mode keeps the prior behaviour (with its warning).
+        peer = _auth_peer(authorization)
+        if peer is None:
+            log.warning(
+                "ACK_UNATTRIBUTED — legacy shared mode (no peer binding "
+                "for this token); ack accepted unscoped"
+            )
         try:
             body = await request.json()
         except json.JSONDecodeError as e:
@@ -694,6 +820,26 @@ def create_listener_app(
             ) from e
         # F1: the ack body's id is a ledger/free key — same validator.
         _validate_message_id(message_id)
+        if peer is not None:
+            # The attribution lives in the index: the row of the message
+            # this id acks must name the authenticated peer as its sender.
+            idx: MetadataIndex | None = state["index"]
+            row = idx.get(message_id) if idx is not None else None
+            if row is None or str(row.get("remote") or "") != peer:
+                log.warning(
+                    "ACK_FOREIGN message_id=%s peer=%s — the acked id does "
+                    "not belong to the authenticated peer (403)",
+                    message_id, peer,
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={
+                        "detail": (
+                            "ack denied: the message was not accepted from "
+                            "the authenticated peer"
+                        )
+                    },
+                )
         resp = state["receiver_ack"].record(message_id, ack_status)
         log.info(
             "ACK_RECEIVED message_id=%s status=%s", message_id, ack_status

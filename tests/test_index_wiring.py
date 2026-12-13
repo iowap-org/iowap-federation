@@ -569,7 +569,9 @@ def test_listener_inserts_and_marks_processed_on_inbox_post(tmp_path, idx):
     config = NodeConfig(
         node_name="fed-a",
         recipients=[
-            Recipient(id="fed-b", age_recipient="", routes=("http~https://b",))
+            Recipient(
+                id="fed-b", routes=("http~https://b",), http_token="tok-b"
+            )
         ],
         listener_token="fed_t_secret",
     )
@@ -583,13 +585,15 @@ def test_listener_inserts_and_marks_processed_on_inbox_post(tmp_path, idx):
         "capability": "image.gen", "remote_task_id": "st-x", "payload": {"a": 1},
     }
     resp = tc.post(
-        "/fed/v1/inbox", json=body, headers={"Authorization": "Bearer fed_t_secret"}
+        "/fed/v1/inbox", json=body, headers={"Authorization": "Bearer tok-b"}
     )
     assert resp.status_code == 202
     row = idx.get(mid)
     assert row is not None
     assert row["state"] == "ACKED"
-    assert row["remote"] == "fed-a"
+    # F3: the ``remote`` slot is the SENDER (the peer the token attributed),
+    # not ``config.node_name`` as before.
+    assert row["remote"] == "fed-b"
     assert row["capability"] == "image.gen"
     assert row["remote_task_id"] == "st-x"
     assert row["processed"] is True

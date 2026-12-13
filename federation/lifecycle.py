@@ -179,6 +179,9 @@ EVENT_NAMES: frozenset[str] = frozenset(
         "MESSAGE_ARCHIVED",
         "MESSAGE_EXPIRED",
         "PAIRING_SPOOF_ALARM",
+        # F3 (security review 2026-12-13): the _origin.peer claim vs the
+        # verified sender fingerprint mismatch on the task leg.
+        "PAIRING_IDENTITY_MISMATCH",
     }
 )
 

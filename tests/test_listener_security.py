@@ -137,6 +137,224 @@ def test_f1_write_target_containment_belt(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# F3 — peer binding: token→peer attribution, results scoping, ack
+# attribution, verified-sender identity on the pin check
+# ---------------------------------------------------------------------------
+def _peer_config() -> NodeConfig:
+    """Two attributable peers (per-recipient tokens) + the shared token."""
+    from federation.config import Recipient
+
+    return NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(id="fed-b", routes=("http~https://b",), http_token="tok-b"),
+            Recipient(id="fed-c", routes=("http~https://c",), http_token="tok-c"),
+        ],
+        listener_token="fed_t_share",
+    )
+
+
+def test_f3_tokens_map_to_their_peers_on_the_index(tmp_path):
+    """The accepted-token map attributes each bearer token to its peer;
+    an accepted message's index row records the VERIFIED sender (the
+    authenticated peer), never ``config.node_name`` (that was the bug)."""
+    from federation.index import MetadataIndex
+
+    cfg = _peer_config()
+    idx = MetadataIndex(tmp_path / "state.db")
+    app = create_listener_app(
+        cfg, inbox_dir=tmp_path / "inbox", index=idx
+    )
+    tc = TestClient(app)
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "pb-1", "type": "task", "payload": {}},
+        headers={"Authorization": "Bearer tok-b"},
+    )
+    assert r.status_code == 202
+    assert idx.get("pb-1")["remote"] == "fed-b"
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "pc-1", "type": "task", "payload": {}},
+        headers={"Authorization": "Bearer tok-c"},
+    )
+    assert r.status_code == 202
+    assert idx.get("pc-1")["remote"] == "fed-c"
+    # legacy shared token: no attribution — the sender slot stays empty
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "ps-1", "type": "task", "payload": {}},
+        headers={"Authorization": "Bearer fed_t_share"},
+    )
+    assert r.status_code == 202
+    assert (idx.get("ps-1") or {"remote": ""})["remote"] in ("", None)
+
+
+def test_f3_results_scoped_to_the_peer(tmp_path):
+    """A peer can only poll results recorded on its own channel; a foreign
+    (but EXISTING) id is a 404, not a leak."""
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state.db")
+    idx.set_result(
+        "res-b", remote_task_id="st-b", remote="fed-b",
+        capability="image.gen", envelope={"message_id": "res-b"},
+    )
+    app = create_listener_app(
+        _peer_config(), inbox_dir=tmp_path / "inbox", result_store=idx
+    )
+    tc = TestClient(app)
+    own = tc.get(
+        "/fed/v1/results/res-b", headers={"Authorization": "Bearer tok-b"}
+    )
+    assert own.status_code == 200
+    foreign = tc.get(
+        "/fed/v1/results/res-b", headers={"Authorization": "Bearer tok-c"}
+    )
+    assert foreign.status_code == 404, foreign.json()
+    share = tc.get(
+        "/fed/v1/results/res-b", headers={"Authorization": "Bearer fed_t_share"}
+    )
+    assert share.status_code == 200  # legacy shared mode retained
+
+
+def test_f3_ack_only_frees_own_peer_ids(tmp_path):
+    """post_ack: only ids attributed to the authenticated peer are freed;
+    a foreign id (or an unknown id) is a 403."""
+    from federation.index import MetadataIndex
+
+    cfg = _peer_config()
+    idx = MetadataIndex(tmp_path / "state.db")
+    idx.insert("msg-b", state="ACKED", remote="fed-b")
+    idx.insert("msg-c", state="ACKED", remote="fed-c")
+    app = create_listener_app(
+        cfg, inbox_dir=tmp_path / "inbox", index=idx
+    )
+    tc = TestClient(app)
+    foreign = tc.post(
+        "/fed/v1/ack",
+        json={"message_id": "msg-b", "status": "accepted"},
+        headers={"Authorization": "Bearer tok-c"},
+    )
+    assert foreign.status_code == 403, foreign.json()
+    unknown = tc.post(
+        "/fed/v1/ack",
+        json={"message_id": "msg-never", "status": "accepted"},
+        headers={"Authorization": "Bearer tok-c"},
+    )
+    assert unknown.status_code == 403
+    own = tc.post(
+        "/fed/v1/ack",
+        json={"message_id": "msg-b", "status": "accepted"},
+        headers={"Authorization": "Bearer tok-b"},
+    )
+    assert own.status_code == 200, own.json()
+    # legacy shared token: prior behaviour retained (ack any known id)
+    legacy = tc.post(
+        "/fed/v1/ack",
+        json={"message_id": "msg-c", "status": "accepted"},
+        headers={"Authorization": "Bearer fed_t_share"},
+    )
+    assert legacy.status_code == 200
+
+
+def test_f3_forged_origin_peer_is_a_403_identity_mismatch(tmp_path):
+    """Claim≠Identity on the task leg: a v2 message whose meta signature
+    pins the sender to pairing (fed-b, sign_fp) but whose ``_origin.peer``
+    claims another cluster is refused with 403 PAIRING_IDENTITY_MISMATCH."""
+    from federation.envelope import build_plaintext_envelope, seal
+    from federation.index import MetadataIndex
+
+    from tests.test_listener import _v2_listener_fixtures
+
+    fx = _v2_listener_fixtures()
+    pairing_store = MetadataIndex(tmp_path / "pairing.db")
+    pairing_store.upsert_pairing(
+        transport="http",
+        cluster_id="fed-b",
+        fingerprint="0" * 16,
+        state="attached",
+        direction="inbound",
+        sign_fingerprint=fx["sender_v2"].local_fingerprint,
+    )
+    app = create_listener_app(
+        _peer_config(),
+        inbox_dir=tmp_path / "inbox",
+        crypto=fx["receiver_v2"],
+        index=pairing_store,
+    )
+    tc = TestClient(app)
+
+    def _post(claim: str, mid: str):
+        plaintext = build_plaintext_envelope(
+            type="task", direction="forward", capability="image.gen",
+            payload={}, message_id=mid,
+        )
+        plaintext["_origin"] = {"peer": claim}
+        return tc.post(
+            "/fed/v1/inbox",
+            json=seal(fx["sender_v2"], plaintext, route="http~b"),
+            headers={"Authorization": "Bearer tok-b"},
+        )
+
+    forged = _post("fed-x", "forge-1")
+    assert forged.status_code == 403, forged.json()
+    assert "PAIRING_IDENTITY_MISMATCH" in forged.json()["detail"]
+    # the honest claim verifies against the same pin and passes
+    honest = _post("fed-b", "forge-2")
+    assert honest.status_code == 202, honest.json()
+
+
+def test_f3_identity_check_requires_a_verified_channel(tmp_path):
+    """Plaintext legacies (no crypto) cannot verify a sender — the identity
+    check is skipped, the schema-pin verdict keeps its prior semantics."""
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state.db")
+    app = create_listener_app(
+        _peer_config(), inbox_dir=tmp_path / "inbox", index=idx
+    )
+    tc = TestClient(app)
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={
+            "message_id": "fb-1", "type": "task", "direction": "forward",
+            "capability": "image.gen", "payload": {},
+            "_origin": {"peer": "fed-x"},
+        },
+        headers={"Authorization": "Bearer tok-b"},
+    )
+    assert r.status_code == 202, r.json()
+
+
+def test_f3_legacy_shared_mode_warns_on_results_and_ack(tmp_path, caplog):
+    """The legacy shared mode is retained, with its warning when the
+    un-attributed results/ack surfaces are used."""
+    import logging
+
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state.db")
+    idx.set_result(
+        "res-l", remote_task_id="st-l", remote="fed-b", envelope={"a": 1}
+    )
+    app = create_listener_app(
+        _plain_config(), inbox_dir=tmp_path / "inbox", result_store=idx,
+        index=MetadataIndex(tmp_path / "msg.db"),
+    )
+    tc = TestClient(app)
+    with caplog.at_level(logging.WARNING):
+        r = tc.get("/fed/v1/results/res-l", headers=AUTH)
+        assert r.status_code == 200
+        r = tc.post(
+            "/fed/v1/ack",
+            json={"message_id": "res-l", "status": "accepted"},
+            headers=AUTH,
+        )
+        assert r.status_code == 200
+    assert any("legacy shared" in rec.message for rec in caplog.records)
+
+# ---------------------------------------------------------------------------
 # F2 — envelope freshness (created_at mandated for v2, age window) + the
 # persistent replay guard
 # ---------------------------------------------------------------------------
