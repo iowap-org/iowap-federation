@@ -397,6 +397,12 @@ def test_f4_fresh_backlog_over_cap_is_refused_429(tmp_path):
     old = time.time() - 700
     for p in inbox.glob("*.json"):
         os.utime(p, (old, old))
+    # R3-2 shed contract: the retry only gets through because the drain
+    # consumed this backlog (its processed markers decide the shed).
+    from federation.ack import mark_inbox_file_processed
+
+    for p in inbox.glob("*.json"):
+        mark_inbox_file_processed(p)
     r = tc.post(
         "/fed/v1/inbox",
         json={"message_id": "flood-1", "type": "task", "payload": {}},
@@ -420,6 +426,11 @@ def test_f4_aged_backlog_is_shed_not_refused(tmp_path):
     (inbox / "old-1.json").write_text('{"message_id": "o"}')
     os.utime(inbox / "old-1.json", (old, old))
     (inbox / "fresh-1.json").write_text('{"message_id": "n"}')
+    # R3-2 shed contract: the drain consumed old-1 (its marker decides the
+    # shed); fresh-1 stays an unprocessed promise and is spared.
+    from federation.ack import mark_inbox_file_processed
+
+    mark_inbox_file_processed(inbox / "old-1.json")
     r = tc.post(
         "/fed/v1/inbox",
         json={"message_id": "new-1", "type": "task", "payload": {}},
@@ -450,6 +461,11 @@ def test_f4_shed_grace_is_configurable(tmp_path):
     recent = time.time() - 120  # older than the 60 s grace, fresher than 600 s
     (inbox / "recent.json").write_text('{"message_id": "r"}')
     os.utime(inbox / "recent.json", (recent, recent))
+    # R3-2 shed contract: the drain consumed recent.json (its marker makes
+    # it a shed-candidate under the tighter grace).
+    from federation.ack import mark_inbox_file_processed
+
+    mark_inbox_file_processed(inbox / "recent.json")
     r = tc.post(
         "/fed/v1/inbox",
         json={"message_id": "new-1", "type": "task", "payload": {}},
@@ -476,6 +492,9 @@ def test_f4_rotate_inbox_429s_when_nothing_is_aged(tmp_path):
     assert excinfo.value.status_code == 429
     old = time.time() - 700
     os.utime(inbox / "m-0.json", (old, old))
+    from federation.ack import mark_inbox_file_processed
+
+    mark_inbox_file_processed(inbox / "m-0.json")  # R3-2: consumed
     assert _rotate_inbox(inbox, 2, grace_seconds=600.0, now=time.time()) == 1
 
 def _fresh_v2_fixtures(tmp_path: Path):

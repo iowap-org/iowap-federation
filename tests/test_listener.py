@@ -392,6 +392,12 @@ def test_rotate_inbox_sheds_oldest_beyond_cap(tmp_path):
         p = inbox / n
         p.write_text('{"message_id": "x"}')
         os.utime(p, (old, old))
+    # R3-2 shed contract: the drain already consumed m-0..m-2 — its
+    # processed markers are what make them shed-candidates now.
+    from federation.ack import mark_inbox_file_processed
+
+    for n in names[:3]:
+        mark_inbox_file_processed(inbox / n)
     assert _rotate_inbox(inbox, 5, grace_seconds=600.0, now=time.time()) == 0
     assert _rotate_inbox(inbox, 2, grace_seconds=600.0, now=time.time()) == 3
     assert sorted(p.name for p in inbox.glob("*.json")) == ["m-3.json", "m-4.json"]
@@ -435,6 +441,11 @@ def test_inbox_post_rotates_over_cap(tmp_path):
     for i in range(2):
         p = inbox / f"backlog-{i}.json"
         os.utime(p, (old, old))
+    # R3-2 shed contract: the drain consumed backlog-0 (marker decides the
+    # shed); backlog-1 stays an unprocessed promise and is spared.
+    from federation.ack import mark_inbox_file_processed
+
+    mark_inbox_file_processed(inbox / "backlog-0.json")
     r = tc.post(
         "/fed/v1/inbox",
         json={
@@ -466,6 +477,9 @@ def test_rotate_inbox_ignores_atomic_temp_files(tmp_path):
     os.utime(inbox / "m-1.json", (old, old))
     (inbox / "m-2.json").write_text("{}")  # fresh — beyond cap, under grace
     (inbox / ".tmp_m-1_abc.json").write_text("{}")  # atomic-write temp file
+    from federation.ack import mark_inbox_file_processed
+
+    mark_inbox_file_processed(inbox / "m-1.json")  # R3-2: consumed by the drain
     assert _rotate_inbox(inbox, 1, grace_seconds=600.0, now=time.time()) == 1
     assert sorted(p.name for p in inbox.glob("*.json")) == [
         ".tmp_m-1_abc.json",

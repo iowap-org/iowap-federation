@@ -283,6 +283,15 @@ def test_listener_writes_stay_bounded_under_load(isolated_fs, node_b_on_a, liste
         os.utime(inbox / name, (base, base))
     for i in range(5):
         os.utime(inbox / f"cap-{i}.json", (base + 5 + i, base + 5 + i))
+    # R3-2 shed contract: exactly the six files the rotation is expected to
+    # shed carry the drain's processed marker (they were consumed).
+    from federation.ack import mark_inbox_file_processed
+
+    for name in (
+        "old-0.json", "old-1.json", "old-2.json",
+        "fresh-1.json", "cap-0.json", "cap-1.json",
+    ):
+        mark_inbox_file_processed(inbox / name)
     removed = _rotate_inbox(inbox, 3, grace_seconds=600.0, now=time.time())
     files = sorted(p.name for p in inbox.glob("*.json"))
     assert files == ["cap-2.json", "cap-3.json", "cap-4.json"]
