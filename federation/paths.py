@@ -18,6 +18,8 @@ message to ``federation/_self/inbox/`` and the daemon drains it back
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 # Mirrors nodes.common.node_utils.BASE_DIR (~/.relay). Overridable in tests.
@@ -62,6 +64,40 @@ def node_state_db_path() -> Path:
     parent dirs — :class:`federation.index.MetadataIndex` creates them.
     """
     return federation_root() / "state.db"
+
+
+def secure_private_write_text(path: Path, text: str) -> None:
+    """Atomically write ``text`` to ``path`` at mode 0600 (D3).
+
+    ``node.yaml`` carries the listener token, the X25519 identity key and
+    the Ed25519 signing seed — it must never rest readable beyond the
+    owner. The old ``tmp.write_text`` inherited the process umask (with a
+    default 0022 umask the swap file sat at 0644 until the replace). The
+    write goes to a ``tempfile.mkstemp`` file IN THE TARGET DIRECTORY
+    (born 0600, umask-proof), is fsynced and ``chmod``ed to 0600, then
+    moved into place with ``os.replace``: a pre-existing weaker-mode file
+    is swapped out wholesale — never widened, no rights-drop window,
+    crash-safe (the temp is replaced or cleaned up, no half file).
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent)
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def ensure_federation_dirs(remote_name: str) -> tuple[Path, Path]:

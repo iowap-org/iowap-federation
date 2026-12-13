@@ -946,12 +946,17 @@ def load_or_create_signing_seed(path: str | Path | None = None) -> bytes:
 
 
 def _write_node_yaml(cfg_path: Path, raw: dict[str, Any]) -> None:
-    """Atomically write ``node.yaml`` preserving key order."""
-    parent = cfg_path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg_path.with_name(cfg_path.name + ".tmp")
-    tmp.write_text(yaml.safe_dump(raw, sort_keys=False, default_flow_style=False))
-    tmp.replace(cfg_path)
+    """Atomically write ``node.yaml`` preserving key order.
+
+    D3: the file carries the listener token and the node's private keys —
+    it rests at mode 0600 regardless of the process umask (the shared
+    private-write primitive: private temp file → chmod → ``os.replace``).
+    """
+    from federation.paths import secure_private_write_text
+
+    secure_private_write_text(
+        cfg_path, yaml.safe_dump(raw, sort_keys=False, default_flow_style=False)
+    )
 
 
 def _utcnow_iso() -> str:
