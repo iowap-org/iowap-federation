@@ -1,16 +1,49 @@
 name: pr-tests
 
+# Manual-by-design (owner 2026-12-13): no push/pull_request triggers. Runs
+# only when started via `gh workflow run pr-tests -f pr=<n>` or the Actions
+# UI. The jobs check out the PR head and report the `tests` / `review-gate`
+# commit-statuses to that head so the branch protection gate still works.
+
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to check (checkout + gate + status binding)"
+        required: false
+        default: "3"
 
 jobs:
+  context:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr }}
+      pr_head: ${{ steps.pr.outputs.pr_head }}
+    steps:
+      - id: pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_INPUT: ${{ github.event.inputs.pr }}
+        run: |
+          set -euo pipefail
+          PR="${PR_INPUT}"
+          if [ -z "$PR" ]; then
+            # Fallback: newest open PR on this repo
+            PR="$(gh pr list --repo "${{ github.repository }}" --limit 1 --json number --jq '.[0].number')"
+          fi
+          head="$(gh api "repos/${{ github.repository }}/pulls/$PR" --jq '.head.sha')"
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          echo "pr_head=$head" >> "$GITHUB_OUTPUT"
+
   tests:
+    needs: context
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ needs.context.outputs.pr_number }}/head
       - name: Checkout iowap-node sibling (the tests stub the node framework)
         uses: actions/checkout@v4
         with:
@@ -29,18 +62,28 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/iowap-node
         run: python -m pytest -q
+      - name: Report `tests` commit-status to the PR head
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha="${{ needs.context.outputs.pr_head }}"
+          state="${{ job.status }}"
+          gh api -X POST "repos/${{ github.repository }}/statuses/$sha" \
+            -f "state=$state" -f "context=tests" \
+            -f "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-  # Merge gate: an independent review verdict must be GREEN before the PR
-  # becomes mergeable. The merge itself stays with Ronny (no auto-merge,
+  # Merge gate: an independent review verdict must be GREEN before the merge
+  # button opens; the merge itself stays with the owner (no auto-merge,
   # 2026-12-13). REVIEW_MODE chooses who provides the verdict:
-  #   copilot — GitHub Copilot code review (requires Copilot seats + the repo
-  #             setting "Copilot → Code review"; Copilot reviews the PR on its
-  #             own, this job only waits for its verdict)
-  #   gate    — the code-reviewer gate cards post a review comment containing
-  #             "Gate <n> ...: PASS" (2026-12-13 fallback while the org has
-  #             no Copilot seat)
+  #   copilot — GitHub Copilot code review (requires seats + the repo
+  #             setting "Copilot → Code review"; Copilot reviews the PR on
+  #             its own, this job only waits for its verdict)
+  #   gate    — the code-reviewer gate cards post a review comment that
+  #             contains "Gate <n> ...: PASS" and carries the checked head
+  #             sha as its last line (no stale passes open the merge)
   review-gate:
-    needs: tests
+    needs: [context, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 18
     env:
@@ -50,5 +93,15 @@ jobs:
       - name: Await merge verdict
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ needs.context.outputs.pr_number }}
         run: python ./.github/scripts/review_gate.py
+      - name: Report `review-gate` commit-status to the PR head
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha="${{ needs.context.outputs.pr_head }}"
+          state="${{ job.status }}"
+          gh api -X POST "repos/${{ github.repository }}/statuses/$sha" \
+            -f "state=$state" -f "context=review-gate" \
+            -f "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

@@ -1,9 +1,17 @@
 name: gitleaks
 
+# Manual-by-design (owner 2026-12-13): no push/pull_request triggers. Runs
+# via `gh workflow run gitleaks -f pr=<n>` or the Actions UI. Scans the PR
+# head's full history and reports the `scan` commit-status to the PR head
+# so the branch protection gate still works.
+
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number whose head is scanned + status-bound"
+        required: false
+        default: "3"
 
 permissions:
   contents: read
@@ -12,10 +20,38 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve PR head
+        id: ctx
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_INPUT: ${{ github.event.inputs.pr }}
+        run: |
+          set -euo pipefail
+          PR="${PR_INPUT}"
+          if [ -z "$PR" ]; then
+            PR="$(gh pr list --repo "${{ github.repository }}" --limit 1 --json number --jq '.[0].number')"
+          fi
+          head="$(gh api "repos/${{ github.repository }}/pulls/$PR" --jq '.head.sha')"
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          echo "pr_head=$head" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
         with:
+          ref: refs/pull/${{ steps.ctx.outputs.pr }}/head
           fetch-depth: 0
+
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+      - name: Report `scan` commit-status to the PR head
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha="${{ steps.ctx.outputs.pr_head }}"
+          if [ "${{ job.status }}" = "success" ]; then state="success"; else state="failure"; fi
+          gh api -X POST "repos/${{ github.repository }}/statuses/$sha" \
+            -f "state=$state" -f "context=scan" \
+            -f "target_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
