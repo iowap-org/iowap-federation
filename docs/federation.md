@@ -25,7 +25,7 @@
 | Durable reply correlation (survives restart) | implemented (T-110) |
 | Pairing handshake (hello → dashboard approve → key pinning) | **implemented (T-113)** — hello per transport × partner (cluster id + fingerprint), approve in the relay dashboard via the heartbeat (`pairings` request field → `pairing_decisions` response field), keys pinned fingerprint-checked **only after approval**; second channel with the same fingerprint = attach (same identity, no second budget), foreign fingerprint = spoof alarm (reject + log, no pin). Store: `pairings` table in the node-level `~/.relay/federation/state.db`. |
 | Capability-exchange heartbeat (fed channel, encrypted, per interval) | **implemented (T-114)** — envelope type `exchange` on the same outbox/listener/inbox pipeline as the tasks, sealed by the route's recipient crypto (no crypto → the send is skipped, there is no plaintext exchange leg); sender: one exchange per recipient per interval (per-recipient `exchange_interval` override, default 60 s) carrying `payload.cluster_id` / `payload.offers` (the `federation.offer` entries with `fed: true`, verbatim) / `payload.subscriptions` (open subscription requests) / `payload.routes` (every route toward the receiver); a multi-transport recipient is ONE exchange with all its routes. Receiver: content-hash dedupe in the node-level `state.db` (`exchanges` table) + per-(cluster, capability) `remote_offers` / `remote_subscriptions` replace-mode rows — identical content is applied exactly once, whichever transport or replay delivers it |
-| Capability namespacing | form fixed 2026-12-12 (`federation:<cluster-id>:<capability>`); not implemented (T-117) |
+| Capability namespacing | **implemented (T-117)** — imported caps are addressed `federation:<cluster-id>:<capability>` verbatim, case-sensitively (`federation/namespace.py`; helpers re-exported from `federation.exchange`); read rule: without prefix = locally, with prefix = exactly one cluster — no shadowing; `schema_hash` is **pinned against at import** (`capability_pins` table in the node-level `state.db`, via `ExchangeManager.process_exchange`'s import gate) — drift invalidates ONLY the instance (cluster + capability) until the pinned form returns, and a task envelope whose `schema_hash` disagrees with the pin is rejected by the listener (409, read-only compare); the heartbeat reports every non-drifted instance to the relay as claimable under its namespaced name, and a claimed `federation:<cluster>:<cap>` routes to that cluster's registered route — the forward envelope names the remote's verbatim capability (the namespace is the importer's local view) |
 | Enforcement of E2EE across all peers | **implemented (T-111)** — a listener with a seal handle configured rejects plaintext task messages (400; only the `handshake` hello rides plaintext, W2); legacy v1 envelopes are dual-read with `ENVELOPE_V1_DUAL_READ` warnings and rejected under `federation.envelope_v2_only: true` (the cut-over switch) |
 
 The status table above mirrors the project board —
@@ -92,9 +92,8 @@ a relay client with the pre-T-113 `heartbeat(caps, in_flight)` signature
 still works (the mirror is dropped and retried next cycle — pending
 requests stay pending until a `pairing_decisions` response arrives).
 
-**Prerequisite:** namespacing of imported capabilities
-(`federation:<cluster-id>:<capability>`, form fixed 2026-12-12) is specified
-in the concept page but **not implemented** — `grep -rn "federation:"
-federation/` returns no hits in the Python package. Until it exists, an
-imported `image.mflux` would collide with a local capability of the same
-name.
+**Prerequisite (satisfied):** namespacing of imported capabilities
+(`federation:<cluster-id>:<capability>`) is **implemented (T-117)** —
+imported instances are distinct names from local caps of the same suffix,
+pinned against their `schema_hash` at import, and reported as claimable
+only while the pinned form holds.
