@@ -31,7 +31,7 @@ from federation.crypto import (
     generate_keypair,
     public_key_fingerprint,
 )
-from federation.envelope import seal as envelope_seal
+from federation.envelope import open as envelope_open, seal as envelope_seal
 from federation.exchange import EXCHANGE_TYPE, ExchangeManager
 from federation.federation_node import FederationDaemon
 from federation.index import MetadataIndex
@@ -92,6 +92,25 @@ def incoming_exchange(
     env["payload"]["cluster_id"] = cluster_id
     env["_origin"] = {"peer": cluster_id if origin_peer is None else origin_peer}
     return env
+
+
+def open_sealed_outbox(pm: PairingManager, remote_pair, sealed: dict) -> dict:
+    """Open a sealed outbox file the way the REMOTE receiver would.
+
+    Since T-111 (M2) the outbox file on disk is sealed at the write
+    point — a sending-side test opens it with the receiver's handle
+    (the remote's secret key + our identity public key) to inspect the
+    inner envelope.
+    """
+    from nacl.public import PrivateKey
+
+    from federation.crypto import Crypto
+
+    recv = Crypto(
+        remote_pair[1],
+        bytes(PrivateKey(pm.identity_sk).public_key),
+    )
+    return envelope_open(recv, sealed)[0]
 
 
 def attach_pairing(pm: PairingManager, remote_pair, *, transport: str,
@@ -354,11 +373,15 @@ def test_exchange_cycle_sends_once_per_interval_and_dedupes_multi_transport(
     files = [f for f in outbox.rglob("*.json") if f.is_file()]
     assert len(files) == 1
     env = json.loads(files[0].read_text())
-    assert env["type"] == "exchange"
+    # T-111: the file on disk is sealed at the write point — route rides
+    # in the clear (the transport resolves it), the body needs the B handle.
+    assert env["v"] == 1
     assert env["route"] == "http~https://fed-b:8791"  # first registered route
-    assert env["payload"]["cluster_id"] == "fed-a"
-    assert env["payload"]["offers"] == [{"name": "image.mflux", "fed": True}]
-    assert env["payload"]["routes"] == ["http~https://fed-b:8791", "matrix~@fed-b"]
+    inner = open_sealed_outbox(pm, remote_pair, env)
+    assert inner["type"] == "exchange"
+    assert inner["payload"]["cluster_id"] == "fed-a"
+    assert inner["payload"]["offers"] == [{"name": "image.mflux", "fed": True}]
+    assert inner["payload"]["routes"] == ["http~https://fed-b:8791", "matrix~@fed-b"]
 
     # inside the interval: no second envelope, and the second transport
     # never gets its own exchange
@@ -431,7 +454,9 @@ def test_only_fed_visible_offers_travel(isolated_fs) -> None:
         next((isolated_fs / "federation" / "outbox" / "http").rglob("*.json"))
         .read_text()
     )
-    assert env["payload"]["offers"] == [
+    # T-111: sealed at the write point → open with the receiver's handle.
+    inner = open_sealed_outbox(pm, remote_pair, env)
+    assert inner["payload"]["offers"] == [
         {"name": "image.mflux", "fed": True, "max_daily": 2},
         {"capability": "text.summarize", "fed": True},
     ]
@@ -623,24 +648,26 @@ def test_milestone_two_nodes_exchange_capabilities_within_interval_deduped(
     # --- A's exchange: the exposed catalogue reaches B, encrypted ----------- #
 
     assert a.daemon._exchange_cycle() == 1
-    # one shared outbox tree (the file channel): A's file carries its own
-    # cluster id in the payload
-    a_env = json.loads(
+    # T-111: the outbox file is sealed at the write point (M2) — route in
+    # the clear (the transport resolves it), the body needs B's handle.
+    a_sealed = json.loads(
         next(
             f.read_text()
             for f in sorted(
                 (isolated_fs / "federation" / "outbox" / "http").rglob("*.json")
             )
-            if json.loads(f.read_text())["payload"]["cluster_id"] == "fed-a"
+            if f.is_file()
         )
     )
-    assert a_env["payload"]["offers"] == [{"name": "image.mflux", "fed": True}]
-    assert a_env["payload"]["routes"] == [f"http~https://{a.remote}:8791"]
+    assert "ciphertext" in a_sealed and "payload" not in a_sealed
+    assert a_sealed["route"] == f"http~https://{a.remote}:8791"
+    a_inner = envelope_open(b.recipient_crypto(), a_sealed)[0]
+    assert a_inner["payload"]["offers"] == [{"name": "image.mflux", "fed": True}]
+    assert a_inner["payload"]["routes"] == [f"http~https://{a.remote}:8791"]
 
-    sealed = envelope_seal(a.recipient_crypto(), a_env)
-    # encrypted on the wire: opaque ciphertext, no catalogue content in clear
-    assert "ciphertext" in sealed and "payload" not in sealed
-    assert _post(listener_b, sealed, "tok-b").status_code == 202
+    # encrypted on the wire: opaque ciphertext, no catalogue content in clear;
+    # the transport moves the sealed file body opaquely
+    assert _post(listener_b, a_sealed, "tok-b").status_code == 202
     assert drain(b) == ["exchange"]
 
     offers = b.exchange.index.remote_offers("fed-a")
@@ -651,19 +678,19 @@ def test_milestone_two_nodes_exchange_capabilities_within_interval_deduped(
     # --- B's exchange: the open subscription request reaches A ------------- #
 
     assert b.daemon._exchange_cycle() == 1
-    b_env = json.loads(
+    b_sealed = json.loads(
         next(
             f.read_text()
             for f in sorted(
                 (isolated_fs / "federation" / "outbox" / "http").rglob("*.json")
             )
-            if json.loads(f.read_text())["payload"]["cluster_id"] == "fed-b"
+            if f.is_file()
         )
     )
-    assert b_env["payload"]["subscriptions"] == ["image.mflux"]
+    b_inner = envelope_open(a.recipient_crypto(), b_sealed)[0]
+    assert b_inner["payload"]["subscriptions"] == ["image.mflux"]
 
-    sealed_b = envelope_seal(b.recipient_crypto(), b_env)
-    assert _post(listener_a, sealed_b, "tok-a").status_code == 202
+    assert _post(listener_a, b_sealed, "tok-a").status_code == 202
     assert drain(a) == ["exchange"]
 
     subs = a.exchange.index.remote_subscriptions("fed-b")
@@ -676,10 +703,12 @@ def test_milestone_two_nodes_exchange_capabilities_within_interval_deduped(
     assert a.daemon._exchange_cycle() == 0  # inside the interval: nothing new
     assert b.daemon._exchange_cycle() == 0
 
-    repeat = json.loads(json.dumps(a_env))  # identical catalog
+    repeat = json.loads(json.dumps(a_inner))  # identical catalog
     repeat["message_id"] = "ex-a-second-arrival"
     repeat["route"] = "matrix~@fed-b"  # a second transport's arrival
-    assert _post(listener_b, envelope_seal(a.recipient_crypto(), repeat), "tok-b").status_code == 202
+    assert _post(
+        listener_b, envelope_seal(a.recipient_crypto(), repeat), "tok-b"
+    ).status_code == 202
     assert drain(b) == ["duplicate"]
     assert [(o["capability"], o["offer"]) for o in b.exchange.index.remote_offers("fed-a")] == [
         ("image.mflux", {"name": "image.mflux", "fed": True})

@@ -542,15 +542,18 @@ def test_registered_transport_without_limit_imposes_no_size_check(
 def test_manifest_ceiling_applies_not_the_crypto_ceiling(
     fake_client, isolated_fs
 ):
-    """Acceptance 2: the payload ceiling is manifest-related, not crypto's.
+    """Acceptance 2 (post-T-111): the ceiling is manifest-related, never crypto's.
 
-    The crypto layer carries a 16-MiB guard (a receiver-side DoS limit);
-    the routing decision must not inherit it: a manifest that allows
-    24 MiB routes a 17-MiB payload.
+    Since T-111 the crypto layer carries NO size constant at all (M7/N6):
+    a manifest that allows 24 MiB routes an arbitrary payload — the old
+    16-MiB crypto ceiling would have rejected 17 MiB.
     """
-    from federation.crypto import MAX_CIPHERTEXT_BYTES
+    import federation.crypto as crypto_mod
 
-    assert MAX_CIPHERTEXT_BYTES < 20 * 1024 * 1024
+    assert not hasattr(crypto_mod, "MAX_CIPHERTEXT_BYTES"), (
+        "the crypto layer must not carry a size constant (M7: the ceiling "
+        "belongs to the transport manifest)"
+    )
     cfg = NodeConfig(
         node_name="fed-a",
         recipients=[
@@ -1557,3 +1560,249 @@ def test_fairuse_slot_released_when_gate_fails(
     d._claim_and_forward("image.gen")
     assert d.tasks_forwarded == 0
     assert pol.in_flight == 0  # released, not leaked
+
+
+# --------------------------------------------------------------------- #
+# T-111: Envelope v2 — sealing at the Outbox write point (M2)
+# --------------------------------------------------------------------- #
+
+def _v2_pairing():
+    """A v2 key-pairing A→B (static X25519 + Ed25519 sign keys both ways)."""
+    from federation.crypto import V2Crypto, generate_keypair, generate_signing_keypair
+
+    a_static_pk, a_static_sk = generate_keypair()
+    b_static_pk, b_static_sk = generate_keypair()
+    a_sign_pk, a_seed = generate_signing_keypair()
+    b_sign_pk, b_seed = generate_signing_keypair()
+    sender = V2Crypto(
+        static_sk=a_static_sk, sign_seed=a_seed,
+        remote_static_pk=b_static_pk, remote_sign_pk=b_sign_pk,
+    )
+    receiver = V2Crypto(
+        static_sk=b_static_sk, sign_seed=b_seed,
+        remote_static_pk=a_static_pk, remote_sign_pk=a_sign_pk,
+    )
+    return sender, receiver, b_static_pk
+
+
+def test_outbox_file_is_v2_sealed_at_write_point(fake_client, isolated_fs):
+    """Acceptance 7: the Outbox file on disk is v2-sealed — no readable
+    payload; the v:2 container with the clear route meta only."""
+    register(isolated_fs, "http")
+    sender, receiver, b_pk = _v2_pairing()
+    from federation.crypto import encode_public_key
+
+    cfg = NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(
+                id="fed-b",
+                age_recipient=encode_public_key(b_pk),
+                routes=("http~https://fed-b:8791",),
+            )
+        ],
+    )
+    d = make_routed_daemon(fake_client, cfg, isolated_fs, FakeTransport())
+    d.crypto_factory = lambda r: sender
+    fake_client._claims = [
+        {
+            "stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen",
+            "payload": {"prompt": "draw a cat"},
+        }
+    ]
+    d._claim_and_forward("image.gen")
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    assert len(list(outbox.iterdir())) == 1
+    (file,) = list(outbox.iterdir())
+    sealed = json.loads(file.read_text())
+    # sealed container: no task data in the clear, no legacy nonce fields
+    assert sealed["v"] == 2
+    assert "draw a cat" not in file.read_text()
+    assert "ciphertext" in sealed and "meta_sig" in sealed
+    assert "nonce" not in sealed and "payload" not in sealed
+    # M11: the routing STAYS readable (the transport resolves the route)
+    assert sealed["route"] == "http~https://fed-b:8791"
+    # the receiver side opens it with its own handle
+    from federation.envelope import open as envelope_open
+
+    inner, header = envelope_open(receiver, sealed)
+    assert inner["payload"] == {"prompt": "draw a cat"}
+    assert header["v"] == 2
+    assert header["route"] == "http~https://fed-b:8791"
+    assert inner["_origin"]["peer"] == "fed-a"
+
+
+def test_outbox_file_sealed_v1_for_legacy_paired_recipient(
+    fake_client, isolated_fs
+):
+    """A recipient without the v2 keys (pinned static key only) stays on
+    the legacy v1 sealed channel — the file is sealed, with a nonce."""
+    register(isolated_fs, "http")
+    from federation.crypto import Crypto, crypto_for_recipient, encode_public_key, generate_keypair
+
+    b_static_pk, b_static_sk = generate_keypair()
+    local_sk = generate_keypair()[1]
+    cfg = NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(
+                id="fed-b",
+                age_recipient=encode_public_key(b_static_pk),
+                routes=("http~https://fed-b:8791",),
+            )
+        ],
+    )
+    d = make_routed_daemon(fake_client, cfg, isolated_fs, FakeTransport())
+    d.crypto_factory = lambda r: crypto_for_recipient(local_sk, r)
+    fake_client._claims = [
+        {
+            "stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen",
+            "payload": {"prompt": "draw a cat"},
+        }
+    ]
+    d._claim_and_forward("image.gen")
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    (file,) = list(outbox.iterdir())
+    sealed = json.loads(file.read_text())
+    assert "draw a cat" not in file.read_text()
+    assert "ciphertext" in sealed and "nonce" in sealed
+    # T-111: the sealed file names its route for the transport (routed mode)
+    assert sealed["route"] == "http~https://fed-b:8791"
+    from nacl.public import PrivateKey
+
+    recv = Crypto(b_static_sk, bytes(PrivateKey(local_sk).public_key))
+    from federation.envelope import open as envelope_open
+
+    inner, _header = envelope_open(recv, sealed)
+    assert inner["payload"] == {"prompt": "draw a cat"}
+
+
+def test_outbox_plaintext_only_for_keyless_recipient(
+    fake_client, fed_config, isolated_fs
+):
+    """A recipient with no crypto resolved (keyless legacy pairing) is the
+    ONLY path that still writes a plaintext envelope (the handshake pins
+    the key; T-111 keeps that bootstrap leg)."""
+    register(isolated_fs, "http")
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
+    d.crypto_factory = lambda r: None  # no keys for fed-b
+    fake_client._claims = [
+        {
+            "stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen",
+            "payload": {"prompt": "draw a cat"},
+        }
+    ]
+    d._claim_and_forward("image.gen")
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    (file,) = list(outbox.iterdir())
+    env = json.loads(file.read_text())
+    assert env["payload"] == {"prompt": "draw a cat"}  # legacy plaintext leg
+
+
+def test_outbox_seal_failure_never_writes_plaintext(
+    fake_client, fed_config, isolated_fs, monkeypatch
+):
+    """A failing seal aborts the forward — the stage is retried, the
+    plaintext never lands in the outbox (M4/N3)."""
+    import federation.federation_node as fed_node
+
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
+    d.crypto_factory = lambda r: _v2_pairing()[0]
+
+    def boom(crypto, envelope, **kw):
+        raise RuntimeError("crypto exploded")
+
+    monkeypatch.setattr(fed_node, "envelope_seal", boom)
+    fake_client._claims = [
+        {
+            "stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen",
+            "payload": {"prompt": "draw a cat"},
+        }
+    ]
+    d._claim_and_forward("image.gen")  # the OSError-ish path keeps the stage
+    assert d.tasks_forwarded == 0
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    assert not outbox.exists() or not any(outbox.iterdir())
+
+
+def test_inbox_drain_opens_v2_envelope_with_v2_handle(
+    fake_client, fed_config, isolated_fs
+):
+    """The daemon's file-level inbox drain decrypts a v2 body when the
+    scope's crypto handle is a V2Crypto (files dropped by a transport)."""
+    from federation.envelope import build_plaintext_envelope, seal
+
+    sender, receiver, _b_pk = _v2_pairing()
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._cryptos["fed-a"] = receiver  # B's handle for A's messages
+    plaintext = build_plaintext_envelope(
+        type="task", direction="forward", capability="image.gen",
+        payload={"prompt": "draw a cat"}, message_id="v2-in-1",
+        remote_task_id="st-1",
+    )
+    plaintext["_origin"] = {"peer": "fed-a", "stage_id": "st-1",
+                            "task_id": "tk-1"}
+    sealed = seal(sender, plaintext, route="http~https://fed-b:8791")
+    inner = d._decrypt_inbox_file("fed-a", sealed)
+    assert inner is not None
+    assert inner["payload"] == {"prompt": "draw a cat"}
+    assert inner["message_id"] == "v2-in-1"
+
+
+def test_inbox_drain_skips_v2_envelope_without_v2_handle(
+    fake_client, fed_config, isolated_fs
+):
+    """A v2 body with only a legacy handle (or no handle) is NOT secretly
+    read: the file is skipped (M4/N3 — no plaintext fallback)."""
+    from federation.crypto import Crypto, generate_keypair
+    from federation.envelope import build_plaintext_envelope, seal
+
+    sender, _receiver, _b_pk = _v2_pairing()
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._cryptos["fed-a"] = Crypto(generate_keypair()[1], generate_keypair()[0])
+    plaintext = build_plaintext_envelope(
+        type="task", direction="forward", capability="image.gen",
+        payload={"prompt": "draw a cat"}, message_id="v2-in-2",
+    )
+    sealed = seal(sender, plaintext)
+    assert d._decrypt_inbox_file("fed-a", sealed) is None
+    # and with NO crypto configured at all for the scope:
+    d._cryptos.pop("fed-a")
+    assert d._decrypt_inbox_file("fed-a", sealed) is None
+
+
+def test_inbox_drain_dual_reads_v1_with_warning(
+    fake_client, fed_config, isolated_fs, caplog
+):
+    """Acceptance 8: an OLD static-crypto_box message is readable during
+    the transition — with a dual-read warning (and gone under v2-only)."""
+    import logging
+
+    from federation.crypto import Crypto, crypto_for_recipient, encode_public_key, generate_keypair
+    from federation.envelope import build_plaintext_envelope, seal
+
+    b_pk, b_sk = generate_keypair()
+    a_pk, a_sk = generate_keypair()
+    sender_v1 = Crypto(a_sk, b_pk)
+    recv_v1 = Crypto(b_sk, a_pk)
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    d._cryptos["fed-a"] = recv_v1
+    plaintext = build_plaintext_envelope(
+        type="task", direction="forward", capability="image.gen",
+        payload={"prompt": "old"}, message_id="v1-in-1",
+    )
+    v1_sealed = seal(sender_v1, plaintext)
+    with caplog.at_level(logging.WARNING):
+        inner = d._decrypt_inbox_file("fed-a", v1_sealed)
+    assert inner is not None and inner["payload"] == {"prompt": "old"}
+    assert any(
+        "ENVELOPE_V1_DUAL_READ" in r.message for r in caplog.records
+    ), "the dual-read acceptance must warn"
+
+    # v2-only enforcement closes the same door at the node level:
+    d.fed_config.envelope_v2_only = True
+    with caplog.at_level(logging.WARNING):
+        assert d._decrypt_inbox_file("fed-a", v1_sealed) is None
+    assert any(
+        "v2-only" in r.message for r in caplog.records
+    )

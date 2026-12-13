@@ -302,3 +302,36 @@ def test_dual_read_legacy_peer_round_trips_to_recipient_cli_view():
     assert r.age_recipient == "pk-b"
     assert r.http_token == "tok-b"
     assert list(r.routes) == ["http~https://fed-b:8791"]
+
+
+def test_recipient_sign_public_key_and_v2_only_default_off():
+    """T-111: recipients may carry the remote's Ed25519 verify key; the
+    v2-only enforcement defaults to False (dual-read transition)."""
+    raw = {
+        "node_name": "fed-a",
+        "federation": {
+            "recipients": [
+                {
+                    "id": "fed-b",
+                    "age_recipient": "age1x",
+                    "sign_public_key": "c2lnbmtleQ==",  # opaque b64, shape only
+                    "routes": ["http~https://fed-b:8791"],
+                }
+            ],
+        },
+    }
+    cfg = load_node_config_from_dict(raw)
+    assert cfg.recipient("fed-b").sign_public_key == "c2lnbmtleQ=="
+    assert cfg.envelope_v2_only is False
+
+
+def test_config_v2_only_enforcement_loaded():
+    raw = {
+        "node_name": "fed-a",
+        "federation": {
+            "envelope_v2_only": True,
+            "recipients": [{"id": "fed-b", "routes": ["http~https://b"]}],
+        },
+    }
+    cfg = load_node_config_from_dict(raw)
+    assert cfg.envelope_v2_only is True

@@ -9,15 +9,15 @@ remote FedNode, which re-submits the task into its own local relay.
 What this version does:
 
 * ``connect`` stores an ``httpx.Client`` session; raises on unreachable.
-* ``sync_outbox`` POSTs each pending outbox file to ``/fed/v1/inbox``.
-  When a :class:`federation.crypto.Crypto` is configured, the plaintext
-  envelope is sealed into a ciphertext envelope first (T-101). The
-  receiver returns an inline ACK (``accepted``/``rejected``/``failed``);
-  on ``accepted`` the outbox file is moved to ``archive/`` and a
-  ``POST /fed/v1/ack`` is sent back so the receiver can free state
-  (T-102). On ``rejected`` the file is archived (terminal). On ``failed``
-  or no-ACK the file stays and is retried per :class:`RetryPolicy`
-  (exponential backoff + full jitter).
+* ``sync_outbox`` POSTs each pending outbox file to ``/fed/v1/inbox``
+  exactly as written (since T-111 the node seals the envelope at the
+  Outbox write point — M2 — so the transport moves the sealed body
+  opaquely). The receiver returns an inline ACK
+  (``accepted``/``rejected``/``failed``); on ``accepted`` the outbox
+  file is moved to ``archive/`` and a ``POST /fed/v1/ack`` is sent back
+  so the receiver can free state (T-102). On ``rejected`` the file is
+  archived (terminal). On ``failed`` or no-ACK the file stays and is
+  retried per :class:`RetryPolicy` (exponential backoff + full jitter).
 * ``sync_inbox`` polls ``/fed/v1/results/{id}`` for pending ids and
   writes any 200-response payload as an inbox file atomically.
 * ``discover_capabilities`` GETs ``/fed/v1/discover`` and returns the
@@ -41,8 +41,6 @@ from federation.ack import (
     ACK_STATUS_REJECTED,
     SenderAck,
 )
-from federation.crypto import Crypto
-from federation.envelope import seal as envelope_seal
 from federation.index import MetadataIndex
 from federation.lifecycle import (
     LifecycleRegistry,
@@ -79,17 +77,13 @@ class HttpTransport(Transport):
         self.pending_ids: set[str] = set()
         # Optional injected httpx transport (MockTransport in tests).
         self._mock_transport: httpx.BaseTransport | None = None
-        # E2EE (T-101). When set, outbound envelopes are sealed with this
-        # Crypto before POSTing. Legacy single-instance mode (``connect()``).
-        self.crypto: Crypto | None = None
         # T-118 routed mode. ``route_config`` maps a full route
         # (``<transport>~<target>``) → ``(target, bearer_token)``; when
         # wired by the daemon the wrapper works WITHOUT ``connect()`` and
         # resolves endpoint + token per outbox file from its route.
-        # ``route_cryptos`` maps route → Crypto (the crypto belongs to the
-        # recipient, not the transport).
+        # Since T-111 the wrapper carries NO crypto: the envelope is
+        # sealed at the Outbox write point (M2) and moved opaquely here.
         self.route_config: "dict[str, tuple[str, str]] | None" = None
-        self.route_cryptos: "dict[str, Crypto] | None" = None
         self._routed_clients: "dict[str, httpx.Client]" = {}
         # Optional explicit archive directory for outbox files after
         # acceptance (wired by the daemon: ``<root>/archive/<transport>``).
@@ -194,8 +188,9 @@ class HttpTransport(Transport):
         immediately (terminal). A network error stops the cycle and
         re-raises so the daemon can back off the whole peer.
 
-        When ``self.crypto`` is set, each plaintext envelope is sealed
-        into a ciphertext envelope before POSTing (T-101).
+        Each file is POSTed exactly as the node wrote it — since T-111
+        that body is the sealed envelope (M2, sealed at the Outbox write
+        point); legacy plaintext files (keyless recipients) ride as-is.
         """
         client = None
         routed = self.route_config is not None
@@ -251,22 +246,11 @@ class HttpTransport(Transport):
                     )
                     continue
 
-            # E2EE: seal the plaintext envelope into a ciphertext envelope.
-            # Routed mode seals with the route's recipient crypto (the key
-            # belongs to the recipient, not the transport).
-            file_crypto = (
-                (self.route_cryptos or {}).get(route) or self.crypto
-                if routed
-                else self.crypto
-            )
+            # T-111: no sealing here — the node sealed the envelope at the
+            # Outbox write point (M2). The file body goes on the wire
+            # opaquely; the transport only needs the clear ``message_id``
+            # (dedupe) and ``route`` (endpoint) routing fields.
             wire_payload: Any = payload
-            if file_crypto is not None:
-                try:
-                    wire_payload = envelope_seal(file_crypto, payload, message_id=message_id)
-                except Exception as e:  # noqa: BLE001 — crypto must not crash the cycle
-                    log.error("encrypt failed for %s: %s", message_id, e)
-                    self._record_failure(message_id, "encrypt_failed")
-                    continue
 
             # Send + handle the inline ACK. Per-file narrowing: legacy mode
             # resolved the client in _require_client(); routed mode via the

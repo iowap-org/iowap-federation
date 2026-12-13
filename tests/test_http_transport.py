@@ -280,16 +280,18 @@ def test_close_releases_client():
 
 
 # --------------------------------------------------------------------- #
-# T-102: ACK-driven archival, E2EE sealing, replay rejection, retry
+# T-102: ACK-driven archival, sealed-file passthrough, replay rejection
 # --------------------------------------------------------------------- #
-def test_sync_outbox_seals_ciphertext_when_crypto_set(tmp_path):
-    """When crypto is configured, the wire body is a ciphertext envelope."""
+def test_sync_outbox_posts_the_sealed_file_body_as_is(tmp_path):
+    """Since T-111 the node seals at the Outbox write point (M2): whatever
+    dict is in the outbox file goes on the wire VERBATIM — the transport
+    (and its legacy ``crypto`` attribute no longer re-seals)."""
     from federation.crypto import Crypto, generate_keypair
-    from federation.envelope import build_plaintext_envelope
+    from federation.envelope import build_plaintext_envelope, seal
 
     a_pk, a_sk = generate_keypair()
     b_pk, b_sk = generate_keypair()
-    sender_crypto = Crypto(a_sk, b_pk)
+    sender_crypto = Crypto(a_sk, b_pk)  # A seals to B at the write point
 
     captured = {}
 
@@ -309,7 +311,6 @@ def test_sync_outbox_seals_ciphertext_when_crypto_set(tmp_path):
         return httpx.Response(404)
 
     t = make_transport(handler)
-    t.crypto = sender_crypto
     t.connect(URL, TOKEN)
     outbox = tmp_path / "outbox"
     outbox.mkdir()
@@ -317,13 +318,15 @@ def test_sync_outbox_seals_ciphertext_when_crypto_set(tmp_path):
         type="task", direction="forward", capability="cap", payload={"x": 1},
         message_id="enc-msg",
     )
-    (outbox / "enc-msg.json").write_text(json.dumps(plaintext))
+    sealed = seal(sender_crypto, plaintext)  # the node's write point
+    assert "ciphertext" in sealed and "nonce" in sealed
+    (outbox / "enc-msg.json").write_text(json.dumps(sealed))
     sent = t.sync_outbox(outbox)
     assert sent == ["enc-msg"]
-    # The wire body was the ciphertext envelope, not the plaintext.
-    assert "ciphertext" in captured["body"]
-    assert "nonce" in captured["body"]
+    # The wire body is the sealed file body, byte-for-byte the node's work.
+    assert captured["body"] == sealed
     assert captured["body"]["message_id"] == "enc-msg"
+    assert "payload" not in captured["body"]  # the payload rides inside the ciphertext
     # File archived on accepted ACK.
     assert not (outbox / "enc-msg.json").exists()
     t.close()
@@ -545,13 +548,15 @@ def test_routed_mode_without_route_stays_queued(tmp_path):
     assert (outbox / "m-no-route.json").exists()
 
 
-def test_routed_mode_seals_per_route_crypto(tmp_path):
-    """Each route's recipient crypto seals the file before the POST."""
+def test_routed_mode_posts_the_presealed_file_per_route(tmp_path):
+    """T-111: the crypto belongs to the node write point — the routed
+    wrapper POSTs the pre-sealed file body opaquely to the route."""
     from federation.crypto import Crypto, generate_keypair
+    from federation.envelope import build_plaintext_envelope, seal
 
     a_pk, a_sk = generate_keypair()  # sender (node A, us)
     b_pk, b_sk = generate_keypair()  # receiver (fed-b)
-    sender_crypto = Crypto(a_sk, b_pk)
+    sender_crypto = Crypto(a_sk, b_pk)  # sealed at A's Outbox write point
     receiver_crypto = Crypto(b_sk, a_pk)
 
     bodies: list[dict] = []
@@ -565,17 +570,19 @@ def test_routed_mode_seals_per_route_crypto(tmp_path):
         return httpx.Response(404)
 
     t = _routed_transport(handler)
-    t.route_cryptos = {"http~https://fed-b.example": sender_crypto}
     outbox = tmp_path / "outbox"
     outbox.mkdir()
-    (outbox / "m-seal.json").write_text(json.dumps({
-        "message_id": "m-seal", "type": "task", "route": "http~https://fed-b.example",
-        "payload": {"secret": "yes"},
-    }))
+    plaintext = build_plaintext_envelope(
+        type="task", direction="forward", capability="cap",
+        payload={"secret": "yes"}, message_id="m-seal",
+    )
+    sealed = seal(sender_crypto, plaintext, route="http~https://fed-b.example")
+    (outbox / "m-seal.json").write_text(json.dumps(sealed))
     sent = t.sync_outbox(outbox)
     assert sent == ["m-seal"]
-    # the wire body was sealed; the receiver opens it with its own Box
-    assert "ciphertext" in bodies[0]
+    # the wire body was the sealed file, verbatim; the receiver opens it
+    # with its own Box.
+    assert bodies[0] == sealed
     from federation.envelope import open as envelope_open
 
     inner, _header = envelope_open(receiver_crypto, bodies[0])

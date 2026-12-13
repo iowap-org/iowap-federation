@@ -57,8 +57,12 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from federation.config import NodeConfig, Recipient, load_node_config
-from federation.crypto import Crypto, CryptoError
-from federation.envelope import open as envelope_open
+from federation.crypto import Crypto, CryptoError, V2Crypto
+from federation.envelope import (
+    _is_v2_envelope,
+    open as envelope_open,
+    seal as envelope_seal,
+)
 from federation.errors import TaskTooLargeForRoute
 from federation.exchange import EXCHANGE_TYPE, ExchangeManager
 from federation.fairuse import FairUseRegistry
@@ -323,7 +327,7 @@ class FederationDaemon:
         # registered transport, lazily built on the first sync cycle).
         self._transports: dict[str, TransportLike] = {}
         # Per-recipient Crypto (T-101), built lazily alongside transports.
-        self._cryptos: dict[str, Crypto | None] = {}
+        self._cryptos: "dict[str, Crypto | V2Crypto | None]" = {}
 
         # T-114: per-recipient exchange due times (``time.monotonic``) — a
         # recipient is sent at most one exchange per interval; only a
@@ -533,7 +537,25 @@ class FederationDaemon:
             if size > limit:
                 raise TaskTooLargeForRoute(route, size, limit)
         dest = self._outbox_path(outbox, message_id)
-        atomic_write_json(dest, envelope)
+        # T-111 (M2): the envelope is sealed at the Outbox write point —
+        # the file on disk is sealed BEFORE the transport touches it. When
+        # the recipient has no crypto resolved (legacy keyless pairing),
+        # the plaintext write stays (the handshake pins the key). The
+        # bookkeeping below reads the PLAINTEXT envelope (the sealed
+        # container only mirrors the routing fields).
+        crypto = self._ensure_recipient_crypto(recipient)
+        writable: dict[str, Any] = envelope
+        if crypto is not None:
+            try:
+                writable = envelope_seal(crypto, envelope, route=route)
+            except Exception as exc:  # noqa: BLE001 — never fall back to plaintext
+                log.error(
+                    "envelope seal failed for %s (route %s, recipient %s): %s "
+                    "— refusing to write it in plaintext",
+                    message_id, route, recipient.id, exc,
+                )
+                raise
+        atomic_write_json(dest, writable)
         # Register + advance the lifecycle tracker.
         lc = Lifecycle(message_id=message_id, state=MessageState.CREATED)
         try:
@@ -692,14 +714,46 @@ class FederationDaemon:
         transport drops a ciphertext envelope). When a Crypto is
         configured for the scope (sender or recipient), decrypt it here.
 
+        T-111: sealed (v1 AND v2) envelopes are both handled — a v2-shaped
+        body needs a v2-capable handle (V2Crypto: the node's static key +
+        the sender's pinned signing key); a v1-shaped body is dual-read
+        with a warning during the transition (and skipped entirely when
+        ``envelope_v2_only`` is enforced).
+
         Returns the plaintext envelope dict, or ``None`` on decrypt
         failure (the caller skips the file). When the body is already
         plaintext, it is returned unchanged.
         """
         if not isinstance(raw, dict):
             return None
+        if _is_v2_envelope(raw):
+            crypto = self._cryptos.get(scope)
+            if not isinstance(crypto, V2Crypto):
+                # File looks like v2 but this scope has no v2 handle —
+                # never fall back to plaintext (M4/N3).
+                log.warning(
+                    "inbox file is a v:2 envelope but no v2 crypto for "
+                    "scope %s — skipping (the sender_fp and signing key "
+                    "pin decide, T-111)",
+                    scope or "-",
+                )
+                return None
+            try:
+                inner, header = envelope_open(crypto, raw)
+            except CryptoError as e:
+                log.error("inbox v2 decrypt failed for scope %s: %s", scope, e)
+                return None
+            emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
+            return inner
         if "ciphertext" not in raw or "nonce" not in raw:
             return raw  # plaintext path
+        if self.fed_config.envelope_v2_only:
+            log.warning(
+                "inbox file is a legacy v:1 envelope and this node enforces "
+                "v2-only — skipping (scope %s)",
+                scope or "-",
+            )
+            return None
         crypto = self._cryptos.get(scope)
         if crypto is None:
             # File looks encrypted but we have no key for this scope — skip.
@@ -708,11 +762,24 @@ class FederationDaemon:
                 scope or "-",
             )
             return None
+        if isinstance(crypto, V2Crypto):
+            log.warning(
+                "inbox file is a legacy v:1 envelope but scope %s only has a "
+                "v2 handle — skipping (legacy keys are no longer configured)",
+                scope or "-",
+            )
+            return None
         try:
             inner, header = envelope_open(crypto, raw)
         except CryptoError as e:
             log.error("inbox decrypt failed for scope %s: %s", scope, e)
             return None
+        log.warning(
+            "ENVELOPE_V1_DUAL_READ message_id=%s — legacy static-crypto_box "
+            "envelope accepted during the T-111 transition (no forward "
+            "secrecy, unsigned meta)",
+            header["message_id"],
+        )
         emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
         return inner
 
@@ -1073,11 +1140,11 @@ class FederationDaemon:
           wrapper config (T-118: the HTTP wrapper reads the endpoint from
           the route's recipient segment and the bearer token from the
           owning recipient's ``http_token``);
-        * ``route_cryptos`` — ``{route: Crypto}`` for per-route sealing
-          (the crypto belongs to the recipient, not the transport);
-        * ``crypto`` (legacy single-instance attribute) — the first crypto
-          built for this transport's routes;
         * ``registry`` / ``retry_policy`` / ``index`` (T-102/T-103).
+
+        Since T-111 the wrapper carries NO crypto: the envelopes are
+        sealed at the Outbox write point (M2) — the transport moves the
+        sealed file opaquely.
         """
         name = manifest.name
         if name in self._transports:
@@ -1090,8 +1157,6 @@ class FederationDaemon:
             log.warning("transport %r failed to build: %s", name, exc)
             return None
         route_config: dict[str, tuple[str, str]] = {}
-        route_cryptos: dict[str, Crypto] = {}
-        fallback_crypto: Crypto | None = None
         for recipient in self.fed_config.recipients:
             if recipient.id not in self._cryptos and self.crypto_factory is not None:
                 try:
@@ -1107,15 +1172,8 @@ class FederationDaemon:
                     continue
                 if recipient.http_token:
                     route_config[route] = (parsed.recipient, recipient.http_token)
-                crypto = self._cryptos.get(recipient.id)
-                if crypto is not None:
-                    route_cryptos[route] = crypto
-                    if fallback_crypto is None:
-                        fallback_crypto = crypto
         for attr, value in (
-            ("crypto", fallback_crypto),
             ("route_config", route_config or None),
-            ("route_cryptos", route_cryptos or None),
             ("archive_dir", federation_root() / "archive" / name),
             ("registry", self.lifecycle),
             ("retry_policy", self.retry_policy),
@@ -1656,7 +1714,18 @@ class FederationDaemon:
             routes=list(recipient.routes),
         )
         dest = self._outbox_path(outbox, envelope["message_id"])
-        atomic_write_json(dest, envelope)
+        # T-111 (M2): sealed at the Outbox write point, like every message.
+        # The resolved crypto is a precondition of this send (S-7) — a seal
+        # failure aborts the send, never writes plaintext.
+        try:
+            sealed = envelope_seal(crypto, envelope, route=route)
+        except Exception as exc:  # noqa: BLE001 — never fall back to plaintext
+            log.error(
+                "exchange seal failed for recipient %s: %s — send aborted",
+                recipient.id, exc,
+            )
+            return False
+        atomic_write_json(dest, sealed)
         # Same-channel bookkeeping as task forwards: the lifecycle tracker +
         # the metadata index (no correlation — an exchange names no stage).
         message_id = envelope["message_id"]
@@ -1696,12 +1765,15 @@ class FederationDaemon:
         """
         return [dict(e) for e in self.fed_config.offer if e.get("fed")]
 
-    def _ensure_recipient_crypto(self, recipient: Recipient) -> Crypto | None:
+    def _ensure_recipient_crypto(self, recipient: Recipient) -> "Crypto | V2Crypto | None":
         """Resolve (and cache) the recipient crypto for the sealed channel.
 
         Mirrors ``_get_transport``'s wiring: the factory result is cached in
         ``_cryptos`` (the pinned key wins in production); a ``None`` factory
-        means crypto is never resolvable.
+        means crypto is never resolvable. Since T-111 the factory prefers a
+        :class:`V2Crypto` (secretstream hybrid) when the node signs and the
+        remote's verify key is known; the legacy v1 ``Crypto`` is the
+        transition fallback.
         """
         crypto = self._cryptos.get(recipient.id)
         if crypto is not None:
@@ -1939,12 +2011,16 @@ def main(argv: list[str] | None = None) -> int:
     from federation.pairing import (
         PairingManager,
         load_or_create_identity_key,
+        load_or_create_signing_seed,
         make_recipient_crypto_factory,
     )
     from federation.paths import node_state_db_path
 
     try:
         identity_sk = load_or_create_identity_key(args.config)
+        # T-111: the node's Ed25519 signing seed (auto-generated in
+        # node.yaml) — the v2 envelopes are signed detached with it (M6).
+        signing_seed = load_or_create_signing_seed(args.config)
         pairing_store = MetadataIndex(node_state_db_path())
         pairing = PairingManager(
             cluster_id=fed_config.node_name,
@@ -1974,8 +2050,10 @@ def main(argv: list[str] | None = None) -> int:
         exchange=exchange,
         # T-113: the handshake provides the recipient key (pinned after the
         # relay's approval); the manual ``age_recipient`` stays the fallback.
+        # T-111: the signing seed upgrades a pinned pairing to the v2
+        # sealed channel (the remote's ``sign_public_key`` decides).
         crypto_factory=make_recipient_crypto_factory(
-            local_sk=identity_sk, pairing=pairing
+            local_sk=identity_sk, pairing=pairing, sign_seed=signing_seed
         ),
     )
     daemon.run()

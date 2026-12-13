@@ -50,9 +50,11 @@ from federation.config import Recipient, _node_yaml_path
 from federation.crypto import (
     Crypto,
     CryptoError,
+    V2Crypto,
     crypto_for_recipient,
     decode_public_key,
     encode_public_key,
+    generate_signing_keypair,
     public_key_fingerprint,
 )
 from federation.index import MetadataIndex
@@ -471,39 +473,85 @@ class PairingManager:
 # Recipient crypto integration: the handshake makes the key available
 # --------------------------------------------------------------------------- #
 
-CryptoFactory = Callable[[Recipient], "Crypto | None"]
+CryptoFactory = Callable[[Recipient], "Crypto | V2Crypto | None"]
 
 
 def make_recipient_crypto_factory(
     *,
     local_sk: bytes,
     pairing: PairingManager | None = None,
+    sign_seed: bytes | None = None,
 ) -> CryptoFactory:
-    """Build the daemon's ``crypto_factory`` wiring (T-113 → T-118).
+    """Build the daemon's ``crypto_factory`` wiring (T-113 → T-118, T-111).
 
-    Resolution order per recipient:
+    Resolution order per recipient — **v2 first** (T-111, DEC 2026-12-12):
 
-    1. the **pinned** key of the attached pairing whose ``cluster_id`` is the
-       recipient id (the handshake provides the key — no manual copy);
-    2. the manually configured ``age_recipient`` (pre-handshake setups);
-    3. ``None`` (no crypto — legacy plaintext path).
+    1. the remote's static X25519 key: the **pinned** key of the attached
+       pairing whose ``cluster_id`` is the recipient id (the handshake
+       provides the key — no manual copy), else the manually configured
+       ``age_recipient`` (pre-handshake setups);
+    2. the remote's Ed25519 verify key: the recipient's configured
+       ``sign_public_key``;
+    3. when the node's own signing seed AND both remote keys exist → a
+       :class:`~federation.crypto.V2Crypto` (the envelope-v2 hybrid);
+    4. otherwise the legacy v:1 :class:`~federation.crypto.Crypto` (static
+       crypto_box) when a static remote key exists — the dual-read
+       transition keeps v1 pairs sending;
+    5. ``None`` (no crypto — legacy plaintext path).
 
     A recipient whose id matches an attached pairing is therefore encrypted
     to the pinned key even if a (stale) manual key is configured.
     """
 
-    def factory(recipient: Recipient) -> Crypto | None:
+    def factory(recipient: Recipient) -> Crypto | V2Crypto | None:
         rid = getattr(recipient, "id", "?")
+        static_pk: bytes | None = None
         if pairing is not None:
-            pinned = pairing.pinned_key(rid)
-            if pinned is not None:
-                return Crypto(local_sk, pinned)
-        try:
-            return crypto_for_recipient(local_sk, recipient)
-        except CryptoError:
+            static_pk = pairing.pinned_key(rid)
+        if static_pk is None:
+            try:
+                crypto_for_recipient(local_sk, recipient)
+                static_pk = _decode_recipient_static_pk(recipient)
+            except CryptoError:
+                static_pk = None
+        if static_pk is None:
             return None
+        # v2 when the node signs (its seed exists) and the remote's verify
+        # key is known for this pairing.
+        if sign_seed is not None:
+            remote_sign_pk = _decode_recipient_sign_pk(recipient)
+            if remote_sign_pk is not None:
+                return V2Crypto(
+                    static_sk=local_sk,
+                    sign_seed=sign_seed,
+                    remote_static_pk=static_pk,
+                    remote_sign_pk=remote_sign_pk,
+                )
+        return Crypto(local_sk, static_pk)
 
     return factory
+
+
+def _decode_recipient_static_pk(recipient: Recipient) -> bytes | None:
+    """The remote's static X25519 key (``age_recipient``), if readable."""
+    pk_b64 = getattr(recipient, "age_recipient", None) or ""
+    if not pk_b64:
+        return None
+    try:
+        return decode_public_key(str(pk_b64))
+    except CryptoError:
+        return None
+
+
+def _decode_recipient_sign_pk(recipient: Recipient) -> bytes | None:
+    """The remote's Ed25519 verify key (``sign_public_key``), if readable."""
+    pk_b64 = getattr(recipient, "sign_public_key", None) or ""
+    if not pk_b64:
+        return None
+    try:
+        return decode_public_key(str(pk_b64))
+    except CryptoError:
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -547,6 +595,39 @@ def load_or_create_identity_key(path: str | Path | None = None) -> bytes:
 def _generate_identity() -> tuple[bytes, bytes]:
     sk = PrivateKey.generate()
     return bytes(sk.public_key), bytes(sk)
+
+
+def load_or_create_signing_seed(path: str | Path | None = None) -> bytes:
+    """Return the node's Ed25519 signing seed, creating it once (T-111).
+
+    The v2 envelope crypto signs the clear meta detached (M6); the seed is
+    the node's own private half, stored in ``node.yaml`` under
+    ``federation.crypto.signing_seed`` (base64, 32 bytes) — auto-generated
+    on first use so no operator manual step exists. The corresponding
+    public half is what peers pin as the recipient's ``sign_public_key``.
+
+    Returns the raw 32-byte seed.
+    """
+    cfg_path = _node_yaml_path(path)
+    raw: dict[str, Any] = {}
+    if cfg_path.exists():
+        raw = yaml.safe_load(cfg_path.read_text()) or {}
+    fed = raw.get("federation") or {}
+    crypto_section = dict(fed.get("crypto") or {})
+    existing = str(crypto_section.get("signing_seed") or "")
+    if existing:
+        # decode_public_key validates base64 + the 32-byte length; it is
+        # the key codec for both halves of the X25519 identity keypair and
+        # for the Ed25519 seed.
+        return decode_public_key(existing)
+    _pk, seed = generate_signing_keypair()
+    fed_section = raw.setdefault("federation", {})
+    fed_section["crypto"] = {
+        **crypto_section,
+        "signing_seed": encode_public_key(seed),
+    }
+    _write_node_yaml(cfg_path, raw)
+    return seed
 
 
 def _write_node_yaml(cfg_path: Path, raw: dict[str, Any]) -> None:

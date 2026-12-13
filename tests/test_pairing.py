@@ -453,4 +453,96 @@ def test_recipient_crypto_factory_falls_back_to_manual_key(
                          "decision": "approved"}])
     crypto2 = factory(recipient_manual)
     assert crypto2.remote_fingerprint == public_key_fingerprint(other[0])
-    assert crypto2.remote_fingerprint != public_key_fingerprint(manual[0])
+
+
+def test_recipient_crypto_factory_prefers_v2_when_sign_keys_resolvable(
+    pm, local_pair
+) -> None:
+    """T-111: with the node's signing seed AND the remote's verify key
+    configured, the factory resolves the v2 hybrid (sealed channel)."""
+    from federation.crypto import V2Crypto, generate_signing_keypair
+
+    remote = fresh_keypair()
+    recipient = Recipient(
+        id="fed-b",
+        age_recipient=encode_public_key(remote[0]),
+        routes=("http~https://fed-b:8791",),
+        sign_public_key=encode_public_key(generate_signing_keypair()[0]),
+    )
+    _sign_pk, sign_seed = generate_signing_keypair()
+    factory = make_recipient_crypto_factory(
+        local_sk=local_pair[1], pairing=pm, sign_seed=sign_seed
+    )
+    crypto = factory(recipient)
+    assert isinstance(crypto, V2Crypto)
+    from nacl.signing import SigningKey
+
+    assert crypto.local_sign_pk == bytes(SigningKey(sign_seed).verify_key)
+    # v2 end-to-end: A seals, the REMOTE B opens with the mirrored handle.
+    remote_sign = generate_signing_keypair()
+    b_handle = V2Crypto(
+        static_sk=remote[1], sign_seed=remote_sign[1],
+        remote_static_pk=local_pair[0], remote_sign_pk=crypto.local_sign_pk,
+    )
+    from federation.envelope import open as envelope_open, seal as envelope_seal
+
+    sealed = envelope_seal(crypto, {"message_id": "fx-1", "payload": {"x": 1}})
+    inner, header = envelope_open(b_handle, sealed)
+    assert inner["payload"] == {"x": 1}
+    assert header["sender_fp"] == crypto.local_fingerprint
+
+
+def test_recipient_crypto_factory_v1_when_remote_sign_key_missing(
+    pm, local_pair
+) -> None:
+    """Without the remote's verify key the pairing stays on the legacy v1
+    sealed channel (the dual-read transition)."""
+    from federation.crypto import V2Crypto, generate_signing_keypair
+
+    remote = fresh_keypair()
+    recipient = Recipient(
+        id="fed-b",
+        age_recipient=encode_public_key(remote[0]),
+        routes=("http~https://fed-b:8791",),
+    )
+    _sign_pk, sign_seed = generate_signing_keypair()
+    factory = make_recipient_crypto_factory(
+        local_sk=local_pair[1], pairing=pm, sign_seed=sign_seed
+    )
+    crypto = factory(recipient)
+    assert isinstance(crypto, Crypto)
+    assert not isinstance(crypto, V2Crypto)
+
+
+def test_recipient_crypto_factory_none_when_unconfigured_keys(
+    pm, local_pair
+) -> None:
+    """A bad ``sign_public_key`` (or none) + a bad ``age_recipient`` →
+    the factory resolves nothing (keyless legacy)."""
+    recipient = Recipient(
+        id="fed-b",
+        age_recipient="not-b64!!",
+        routes=("http~https://fed-b:8791",),
+        sign_public_key="also-bad!!",
+    )
+    factory = make_recipient_crypto_factory(local_sk=local_pair[1], pairing=pm)
+    assert factory(recipient) is None
+
+
+def test_load_or_create_signing_seed_idempotent(tmp_path: Path) -> None:
+    """T-111: the node's Ed25519 seed is auto-created once in node.yaml
+    (federation.crypto.signing_seed) and reloaded unchanged."""
+    from federation.pairing import load_or_create_signing_seed
+
+    cfg_path = tmp_path / "node.yaml"
+    cfg_path.write_text("node_name: fed-a\nfederation:\n  offer: []\n")
+    seed1 = load_or_create_signing_seed(cfg_path)
+    assert len(seed1) == 32
+    seed2 = load_or_create_signing_seed(cfg_path)
+    assert seed2 == seed1
+    # the seed landed in the yaml under federation.crypto.signing_seed
+    import yaml
+
+    raw = yaml.safe_load(cfg_path.read_text())
+    stored = raw["federation"]["crypto"]["signing_seed"]
+    assert decode_public_key(stored) == seed1

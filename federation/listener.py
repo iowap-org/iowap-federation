@@ -54,8 +54,8 @@ from federation.ack import (
     parse_ack_body,
 )
 from federation.config import NodeConfig, load_node_config
-from federation.crypto import Crypto, CryptoError, SizeGuard
-from federation.envelope import open as envelope_open
+from federation.crypto import Crypto, CryptoError, SizeGuard, V2Crypto
+from federation.envelope import _is_v2_envelope, open as envelope_open
 from federation.index import MetadataIndex
 from federation.lifecycle import (
     MessageState,
@@ -63,6 +63,7 @@ from federation.lifecycle import (
     atomic_write_bytes,
     emit_event,
 )
+from federation.pairing import HANDSHAKE_TYPE
 from federation.paths import ensure_federation_dirs, federation_root
 
 log = logging.getLogger("federation.listener")
@@ -140,12 +141,13 @@ def create_listener_app(
     config: NodeConfig,
     *,
     inbox_dir: Path | None = None,
-    crypto: Crypto | None = None,
+    crypto: "Crypto | V2Crypto | None" = None,
     size_guard: SizeGuard | None = None,
     replay_guard: ReplayGuard | None = None,
     receiver_ack: ReceiverAck | None = None,
     index: MetadataIndex | None = None,
     inbox_max_files: int | None = None,
+    envelope_v2_only: bool | None = None,
 ) -> FastAPI:
     """Build the FedNode listener FastAPI app.
 
@@ -160,13 +162,21 @@ def create_listener_app(
     after every accepted write the oldest ``.json`` files beyond the cap are
     deleted. Defaults to :data:`INBOX_MAX_FILES`.
 
-    E2EE (T-101):
-    * ``crypto`` — a :class:`federation.crypto.Crypto` for the single
-      expected sender. When supplied, inbox bodies are treated as
-      ciphertext envelopes and decrypted after structural checks. When
-      ``None`` the listener accepts plaintext envelopes (pre-T-101 mode).
+    E2EE (T-101 + T-111):
+    * ``crypto`` — the seal handle for the expected sender: a
+      :class:`federation.crypto.V2Crypto` (v2, the secretstream hybrid) or a
+      :class:`federation.crypto.Crypto` (legacy v1 static box, dual-read).
+      When supplied, inbox bodies are treated as ciphertext envelopes and
+      decrypted after structural checks; the PLAINTEXT fallback is closed
+      (M4/N3) — a plaintext body is rejected with 400 *unless* it is a
+      ``handshake`` hello (the pairing bootstrap, W2).
+    * ``envelope_v2_only`` — reject legacy v:1 envelopes outright
+      (cut-over enforcement; T-111). Defaults to the node config's
+      ``envelope_v2_only`` (False — the dual-read transition keeps v1
+      readable, with a warning).
     * ``size_guard`` — optional :class:`federation.crypto.SizeGuard` for
-      the cheap pre-decryption DoS checks. Defaults to a fresh guard.
+      the cheap pre-decryption DoS checks. Defaults to a fresh guard
+      (NO default size ceiling — M7).
 
     Lifecycle (T-102):
     * ``replay_guard`` — optional :class:`federation.lifecycle.ReplayGuard`.
@@ -188,6 +198,10 @@ def create_listener_app(
     guard = size_guard or SizeGuard()
     replay = replay_guard or ReplayGuard()
     ack_ledger = receiver_ack or ReceiverAck()
+    # T-111: the v2-only cut-over flag (config default + explicit override).
+    v2_only = (
+        config.envelope_v2_only if envelope_v2_only is None else envelope_v2_only
+    )
 
     state: dict[str, Any] = {
         "config": config,
@@ -197,6 +211,7 @@ def create_listener_app(
             int(inbox_max_files) if inbox_max_files is not None else INBOX_MAX_FILES
         ),
         "crypto": crypto,
+        "envelope_v2_only": v2_only,
         "size_guard": guard,
         "replay_guard": replay,
         "receiver_ack": ack_ledger,
@@ -222,14 +237,25 @@ def create_listener_app(
         """Parse + (optionally) decrypt the inbox body.
 
         Returns ``(plaintext_envelope, message_id)``. Raises
-        ``HTTPException`` (400/401-equivalent for crypto failures) on a
+        ``HTTPException`` (400/409-equivalent for crypto failures) on a
         malformed or tampered body. The cheap structural checks run
         *before* decryption (DoS guard).
 
-        When no crypto is configured the body is parsed as a plaintext
-        envelope (pre-T-101 path — both modes coexist so tests pass).
+        T-111 version dispatch by SHAPE (the wire carries its version in
+        the clear — ``v``/``meta_sig``):
+
+        * v2-shaped → opened with the v2 handle (signature first, then the
+          secretstream hybrid). A listener whose handle is v1-only
+          rejects the body (it cannot authenticate/decrypt v2).
+        * v1-shaped (``nonce`` + ``ciphertext``) → legacy dual-read with a
+          warning when the handle is v1; rejected when v2-only is
+          enforced or no v1 handle exists.
+        * plaintext body → accepted ONLY when it is a ``handshake`` hello
+          (the pairing bootstrap) or no crypto is configured at all
+          (legacy listeners); otherwise 400 — the E2EE fallback is
+          closed (M4/N3).
         """
-        crypto_box: Crypto | None = state["crypto"]
+        crypto_box: "Crypto | V2Crypto | None" = state["crypto"]
         try:
             raw = json.loads(body)
         except json.JSONDecodeError as e:
@@ -242,9 +268,16 @@ def create_listener_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="envelope must be a JSON object",
             )
-        # Heuristic: a ciphertext envelope carries ``ciphertext`` +
-        # ``nonce``; a plaintext envelope carries ``type``/``payload``.
-        if crypto_box is not None and "ciphertext" in raw and "nonce" in raw:
+        if _is_v2_envelope(raw):
+            if not isinstance(crypto_box, V2Crypto):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "v:2 envelope but this listener has no v2 receiver "
+                        "configured (signing key pin for the sender is "
+                        "missing, T-111)"
+                    ),
+                )
             try:
                 inner, header = envelope_open(crypto_box, raw, size_guard=guard)
             except CryptoError as e:
@@ -257,7 +290,56 @@ def create_listener_app(
                 ) from e
             emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
             return inner, header["message_id"]
-        # Plaintext path.
+        # Heuristic: a v1 ciphertext envelope carries ``ciphertext`` +
+        # ``nonce``; a plaintext envelope carries ``type``/``payload``.
+        if crypto_box is not None and "ciphertext" in raw and "nonce" in raw:
+            if state["envelope_v2_only"]:
+                # T-111 acceptance 6: a v1 body to a v2-only listener is a
+                # downgrade attempt, never honoured.
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="legacy v:1 envelope rejected (v2-only enforcement)",
+                )
+            if isinstance(crypto_box, V2Crypto):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        "legacy v:1 envelope but no v1 receiver key is "
+                        "configured for this pairing"
+                    ),
+                )
+            try:
+                inner, header = envelope_open(crypto_box, raw, size_guard=guard)
+            except CryptoError as e:
+                # Tamper / wrong key / bad size — surface as a 400 so the
+                # sender can move the message to REJECTED. Auth-bound
+                # (only an authenticated peer can reach here).
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"decrypt failed: {e}",
+                ) from e
+            log.warning(
+                "ENVELOPE_V1_DUAL_READ message_id=%s — legacy static-"
+                "crypto_box envelope accepted during the T-111 transition "
+                "(no forward secrecy, unsigned meta)",
+                header["message_id"],
+            )
+            emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
+            return inner, header["message_id"]
+        # Plaintext fallback (CLOSED — T-111, M4/N3): a plaintext body is
+        # only tolerated when no crypto is configured at all (legacy
+        # listeners) or when it is a handshake hello (the pairing
+        # bootstrap rides plaintext by design, W2).
+        etype = str(raw.get("type") or "")
+        if crypto_box is not None and etype != HANDSHAKE_TYPE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "plaintext envelope rejected: this listener enforces "
+                    "end-to-end encryption (v2 sealed channel); only the "
+                    "handshake bootstrap rides plaintext"
+                ),
+            )
         message_id = raw.get("message_id")
         if not message_id or not isinstance(message_id, str):
             raise HTTPException(

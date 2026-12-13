@@ -70,6 +70,12 @@ class Recipient:
     age_recipient: str = ""
     routes: tuple[str, ...] = ()
     http_token: str = ""
+    # T-111: the recipient's Ed25519 (verify) key, base64 — the key whose
+    # fingerprint arrives as the v2 envelope's ``sender_fp`` and whose
+    # detached signature over the clear meta authenticates their v2
+    # envelopes. Optional: a pairing without it stays on the v1 (legacy)
+    # sealed channel until the key is pinned/configured.
+    sign_public_key: str = ""
     # T-114: the open subscription requests we tell this cluster about
     # (``<capability>`` strings or verbatim dicts).
     subscriptions: tuple[Any, ...] = ()
@@ -119,6 +125,10 @@ class NodeConfig:
     # ``federation.peers`` records. Not writable via node.yaml — populated
     # by the loader so migrated old pairings keep working on the listener.
     legacy_peer_tokens: set[str] = field(default_factory=set)
+    # T-111: v2-only enforcement on RECEIVE — when set, legacy v:1
+    # envelopes are rejected instead of dual-read (the transition is over).
+    # Default False: the dual-read transition (accept v:1 with a warning).
+    envelope_v2_only: bool = False
 
     def recipient(self, recipient_id: str) -> Recipient:
         for r in self.recipients:
@@ -218,6 +228,8 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
                 age_recipient=str(age_recipient),
                 routes=tuple(str(r) for r in routes),
                 http_token=http_token,
+                # T-111: the recipient's Ed25519 verify key (v2 envelopes)
+                sign_public_key=str(entry.get("sign_public_key") or ""),
                 # T-114: open subscription requests + exchange cadence
                 subscriptions=tuple(entry.get("subscriptions") or ()),
                 exchange_interval=entry.get("exchange_interval"),
@@ -230,5 +242,7 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         listener_token=fed_section.get("listener_token"),
         recipients=recipients,
         legacy_peer_tokens=legacy_tokens,
+        # T-111: v2-only enforcement (rejects v:1 envelopes on receive).
+        envelope_v2_only=bool(fed_section.get("envelope_v2_only") or False),
     )
 

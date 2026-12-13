@@ -418,3 +418,242 @@ def test_rotate_inbox_ignores_atomic_temp_files(tmp_path):
         ".tmp_m-1_abc.json",
         "m-2.json",
     ]
+
+
+# --------------------------------------------------------------------- #
+# T-111: envelope v2, dual-read + the closed plaintext fallback
+# --------------------------------------------------------------------- #
+
+def _v2_listener_fixtures():
+    """A→B key material: B is the listener node, A the remote sender."""
+    from federation.crypto import (
+        Crypto,
+        V2Crypto,
+        encode_public_key,
+        generate_keypair,
+        generate_signing_keypair,
+    )
+
+    a_pk, a_sk = generate_keypair()
+    b_pk, b_sk = generate_keypair()
+    a_sign_pk, a_seed = generate_signing_keypair()
+    b_sign_pk, b_seed = generate_signing_keypair()
+    sender_v2 = V2Crypto(
+        static_sk=a_sk, sign_seed=a_seed,
+        remote_static_pk=b_pk, remote_sign_pk=b_sign_pk,
+    )
+    receiver_v2 = V2Crypto(
+        static_sk=b_sk, sign_seed=b_seed,
+        remote_static_pk=a_pk, remote_sign_pk=a_sign_pk,
+    )
+    sender_v1 = Crypto(a_sk, b_pk)
+    receiver_v1 = Crypto(b_sk, a_pk)
+    return {
+        "sender_v2": sender_v2,
+        "receiver_v2": receiver_v2,
+        "sender_v1": sender_v1,
+        "receiver_v1": receiver_v1,
+        "a_sign_pk": a_sign_pk,
+        "a_static_pk": a_pk,
+        "b_static_pk_b64": encode_public_key(b_pk),
+    }
+
+
+def test_inbox_accepts_v2_envelope_and_writes_inner(tmp_path):
+    from federation.envelope import build_plaintext_envelope, seal
+
+    fx = _v2_listener_fixtures()
+    cfg = _listener_config()
+    app = create_listener_app(
+        cfg, inbox_dir=tmp_path / "inbox", crypto=fx["receiver_v2"]
+    )
+    c = TestClient(app)
+    plaintext = build_plaintext_envelope(
+        type="task", direction="forward", capability="image.gen",
+        payload={"prompt": "hi"}, message_id="v2-post-1",
+    )
+    sealed = seal(fx["sender_v2"], plaintext, route="http~b")
+    r = c.post("/fed/v1/inbox", json=sealed, headers=auth_headers())
+    assert r.status_code == 202
+    written = json.loads((tmp_path / "inbox" / "v2-post-1.json").read_text())
+    # the listener decodes: the daemon's inbox file is the PLAINTEXT inner
+    assert written["payload"] == {"prompt": "hi"}
+    assert "ciphertext" not in written and "meta_sig" not in written
+
+
+def test_inbox_rejects_tampered_v2_envelope(tmp_path):
+    from federation.envelope import build_plaintext_envelope, seal
+
+    fx = _v2_listener_fixtures()
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+        crypto=fx["receiver_v2"],
+    )
+    c = TestClient(app)
+    sealed = seal(fx["sender_v2"], build_plaintext_envelope(
+        type="task", direction="forward", capability="c",
+        payload={"s": "x"}, message_id="v2-tamper",
+    ))
+    bad = dict(sealed)
+    ct = bad["ciphertext"]
+    bad["ciphertext"] = ct[:-1] + ("A" if ct[-1] != "A" else "B")
+    r = c.post("/fed/v1/inbox", json=bad, headers=auth_headers())
+    assert r.status_code == 400
+    assert "decrypt failed" in r.json()["detail"]
+
+
+def test_inbox_dual_reads_v1_envelope_with_warning(tmp_path, caplog):
+    """Acceptance 8: an old static-crypto_box body is accepted during the
+    transition, with an ENVELOPE_V1_DUAL_READ warning."""
+    import logging
+
+    from federation.envelope import build_plaintext_envelope, seal
+
+    fx = _v2_listener_fixtures()
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+        crypto=fx["receiver_v1"],
+    )
+    c = TestClient(app)
+    sealed = seal(fx["sender_v1"], build_plaintext_envelope(
+        type="task", direction="forward", capability="c",
+        payload={"prompt": "old"}, message_id="v1-dual",
+    ))
+    with caplog.at_level(logging.WARNING):
+        r = c.post("/fed/v1/inbox", json=sealed, headers=auth_headers())
+    assert r.status_code == 202
+    assert any("ENVELOPE_V1_DUAL_READ" in rec.message for rec in caplog.records)
+    written = json.loads((tmp_path / "inbox" / "v1-dual.json").read_text())
+    assert written["payload"] == {"prompt": "old"}
+
+
+def test_inbox_rejects_v1_envelope_under_v2_only_enforcement(tmp_path):
+    """Acceptance 6: a v1 (static-crypto_box) body to a v2-only listener is
+    a downgrade attempt — rejected, never honoured."""
+    from federation.envelope import build_plaintext_envelope, seal
+
+    fx = _v2_listener_fixtures()
+    # a listener that speaks v2 AND still carries the v1 handle: the
+    # v2-only flag kills the v1 leg.
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+        crypto=fx["receiver_v1"], envelope_v2_only=True,
+    )
+    c = TestClient(app)
+    sealed = seal(fx["sender_v1"], build_plaintext_envelope(
+        type="task", direction="forward", capability="c",
+        payload={"prompt": "old"}, message_id="v1-downgrade",
+    ))
+    r = c.post("/fed/v1/inbox", json=sealed, headers=auth_headers())
+    assert r.status_code == 400
+    assert "v2-only" in r.json()["detail"]
+    assert not (tmp_path / "inbox" / "v1-downgrade.json").exists()
+
+
+def test_inbox_rejects_v1_envelope_with_only_v2_receiver_configured(tmp_path):
+    """A listener wired for the v2 channel has no legacy key: v1 bodies
+    cannot be authenticated/decrypted — 400."""
+    from federation.envelope import build_plaintext_envelope, seal
+
+    fx = _v2_listener_fixtures()
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+        crypto=fx["receiver_v2"],
+    )
+    c = TestClient(app)
+    sealed = seal(fx["sender_v1"], build_plaintext_envelope(
+        type="task", direction="forward", capability="c",
+        payload={}, message_id="v1-no-key",
+    ))
+    r = c.post("/fed/v1/inbox", json=sealed, headers=auth_headers())
+    assert r.status_code == 400
+
+
+def test_inbox_rejects_v2_envelope_with_only_v1_receiver_configured(tmp_path):
+    """A v2-only sender posting to a pre-T-111-style v1 listener: 400
+    (version too new for that receiver — an operator upgrade situation)."""
+    from federation.envelope import build_plaintext_envelope, seal
+
+    fx = _v2_listener_fixtures()
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+        crypto=fx["receiver_v1"],
+    )
+    c = TestClient(app)
+    sealed = seal(fx["sender_v2"], build_plaintext_envelope(
+        type="task", direction="forward", capability="c",
+        payload={}, message_id="v2-v1-listener",
+    ))
+    r = c.post("/fed/v1/inbox", json=sealed, headers=auth_headers())
+    assert r.status_code == 400
+    assert "v2" in r.json()["detail"]
+
+
+def test_inbox_closes_the_plaintext_fallback_when_crypto_configured(tmp_path):
+    """M4/N3: with a seal handle configured, a plaintext task body is
+    REJECTED — the pre-T-101 fallback is closed."""
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+        crypto=_v2_listener_fixtures()["receiver_v2"],
+    )
+    c = TestClient(app)
+    r = c.post(
+        "/fed/v1/inbox",
+        json={
+            "message_id": "plain-1", "type": "task",
+            "direction": "forward", "capability": "image.gen",
+            "created_at": "2026-12-13T00:00:00+00:00",
+            "payload": {"prompt": "unencrypted"},
+        },
+        headers=auth_headers(),
+    )
+    assert r.status_code == 400
+    assert "plaintext" in r.json()["detail"]
+    assert not (tmp_path / "inbox" / "plain-1.json").exists()
+
+
+def test_inbox_still_accepts_the_plaintext_handshake_bootstrap(tmp_path):
+    """W2: the pairing hello rides plaintext by design — it must still be
+    accepted on a listener with crypto configured (it carries the key
+    offer; nothing else plaintext gets in)."""
+    from federation.crypto import encode_public_key
+
+    fx = _v2_listener_fixtures()
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+        crypto=fx["receiver_v2"],
+    )
+    c = TestClient(app)
+    hello = {
+        "message_id": "hello-1", "type": "handshake", "direction": "handshake",
+        "capability": "", "created_at": "2026-12-13T00:00:00",
+        "payload": {
+            "cluster_id": "fed-b",
+            "fingerprint": "0123456789abcdef",
+            "key_offer": encode_public_key(fx["a_static_pk"]),
+            "sign_public_key": encode_public_key(fx["a_sign_pk"]),
+        },
+        "route": "http~https://fed-b:8791",
+    }
+    r = c.post("/fed/v1/inbox", json=hello, headers=auth_headers())
+    assert r.status_code == 202
+    assert (tmp_path / "inbox" / "hello-1.json").exists()
+
+
+def test_inbox_without_crypto_keeps_the_legacy_plaintext_mode(tmp_path):
+    """A listener with NO seal handle (crypto=None) keeps its legacy
+    behavior: a plaintext body is parsed as the envelope (pre-T-101)."""
+    app = create_listener_app(_listener_config(), inbox_dir=tmp_path / "inbox")
+    c = TestClient(app)
+    r = c.post(
+        "/fed/v1/inbox",
+        json={
+            "message_id": "plain-2", "type": "task",
+            "direction": "forward", "capability": "image.gen",
+            "created_at": "2026-12-13T00:00:00+00:00",
+            "payload": {"prompt": "hi"},
+        },
+        headers=auth_headers(),
+    )
+    assert r.status_code == 202
+    assert (tmp_path / "inbox" / "plain-2.json").exists()
