@@ -65,7 +65,15 @@ from federation.envelope import (
 )
 from federation.errors import TaskTooLargeForRoute
 from federation.exchange import EXCHANGE_TYPE, ExchangeManager
-from federation.fairuse import FairUseRegistry
+from federation.fairuse import (
+    DEFAULT_QUEUE_CAPACITY,
+    DEFAULT_QUEUE_SECONDS,
+    FairUse,
+    FairUseRegistry,
+    Grant,
+    LimitQueue,
+    parse_grant,
+)
 from federation.index import (
     MetadataIndex,
     ensure_partition_dir,
@@ -254,13 +262,6 @@ class FederationDaemon:
         self.crypto_factory = crypto_factory
         self.base_dir = Path(base_dir) if base_dir else federation_root()
 
-        # Fair-Use enforcement (T-099). Optional: when ``None`` (or when a
-        # registry is present but ``enforce=False``) the daemon never blocks
-        # a claim. When enforced, ``_claim_and_forward`` reserves a
-        # parallel+daily slot on a successful claim and releases the slot
-        # when the reply completes (or the stage is abandoned).
-        self.fairuse = fairuse_registry or FairUseRegistry(enforce=False)
-
         # T-102 lifecycle: per-message state tracker + TTL-pruned replay
         # guard. The registry is shared with the transport so the ACK
         # handler can advance state.
@@ -293,6 +294,44 @@ class FederationDaemon:
         # wires it with the node-level state.db (shared with the pairing
         # store — the dedupe state and the remote catalog are durable).
         self.exchange = exchange
+
+        # T-116/T-121: fair-use enforcement is ON by default (SPEC S-10) —
+        # the old default (``enforce=False``, nothing was ever gated) is
+        # retired. An old config without a ``federation.fairuse`` section
+        # keeps working; the default-on switch is WARNED so operators know
+        # the behaviour changed. The budget counters come from the
+        # node-level state.db when it is wired (the catalog store).
+        if fairuse_registry is not None:
+            self.fairuse = fairuse_registry
+        else:
+            self.fairuse = FairUseRegistry(
+                enforce=self.fed_config.fairuse.enforce,
+                counters=self.exchange.index if self.exchange is not None
+                else self.index,
+            )
+        if self.fed_config.fairuse.enforce and not self.fed_config.fairuse.explicit:
+            log.warning(
+                "FAIRUSE_DEFAULT_ON: fair-use enforcement is enabled "
+                "(T-121, SPEC S-10) — limits follow the grants and the "
+                "defaults (parallel=%d, daily=%d). Declare "
+                "federation.fairuse.enforce=false to keep the legacy "
+                "off-behaviour.",
+                self.fairuse.default_max_parallel,
+                self.fairuse.default_max_daily,
+            )
+
+        # T-116/T-120: the bounded hold queue with a Frist (queue_seconds,
+        # queue_capacity from node.yaml ``federation.fairuse``).
+        self.limit_queue = LimitQueue(
+            queue_seconds=self.fed_config.fairuse.queue_seconds,
+            queue_capacity=self.fed_config.fairuse.queue_capacity,
+        )
+        # Held inbound tasks (the mirror's queue → the inbox file): message
+        # id → {"key", "path", "scope"} (the sweep re-tries / expires them).
+        self._fair_held: dict[str, dict[str, Any]] = {}
+        # Stage → policy binding for the reply-side release (the claim
+        # reserved the credit before the forward; the reply completes it).
+        self._forward_policy_by_stage: dict[str, FairUse] = {}
 
         iv = intervals or {}
         self.heartbeat_interval = iv.get("heartbeat", HEARTBEAT_INTERVAL)
@@ -693,18 +732,44 @@ class FederationDaemon:
 
         Pure-ish (only touches the relay client + filesystem); safe to call
         from a test without threads. On a 204 (``claim`` returns ``None``) it
-        is a no-op. When a fair-use policy is enforced for ``capability`` and
-        the parallel/daily cap is exhausted, the claim is skipped entirely
-        (no ``client.claim`` call) so the stage stays available for a peer.
+        is a no-op.
+
+        T-116 Grant-Gate: a namespaced capability is only claimed when its
+        imported instance is granted (Grant-Key = (cluster, capability)); a
+        strict offer that does not name this cluster blocks the claim — no
+        silent import. The fair-use gate consults the grant's limits; the
+        minute-rate axis queues with a Frist (T-120) instead of failing the
+        claim, the daily budget rejects hard.
         """
-        # Fair-use gate (T-099): skip claiming while the cap is exhausted.
-        policy = self.fairuse.for_cap(capability)
-        if policy is not None and not policy.can_claim():
-            log.info(
-                "FAIRUSE_SKIP capability=%s — parallel/daily cap exhausted",
-                capability,
+        key_cluster, cap_key, grant, granted = self._claim_grant_view(capability)
+        if not granted:
+            log.warning(
+                "GRANT_MISSING cluster=%s capability=%s — the mirrored "
+                "offer does not grant this cluster; import (claim) stays "
+                "blocked",
+                key_cluster, cap_key,
             )
             return
+        # Fair-use gate (T-099 + T-119/T-120): the grant's limits decide.
+        policy = self.fairuse.for_cap(
+            key_cluster, cap_key,
+            limits=(grant.limits_dict() if grant is not None else None),
+        )
+        if policy is not None:
+            block = policy.block_reason()
+            if block == "rate":
+                # DEC 2026-10-22/23: the pacing limit → the demand waits in
+                # the bounded queue with a Frist; the stage stays with the
+                # relay (the relay is its queue) until the budget fits.
+                self.limit_queue.hold((key_cluster, cap_key))
+                return
+            if block is not None:
+                log.info(
+                    "FAIRUSE_SKIP capability=%s cluster=%s reason=%s — "
+                    "cap exhausted",
+                    cap_key, key_cluster or "-", block,
+                )
+                return
         try:
             stage = self.client.claim(capability)
         except Exception as exc:  # noqa: BLE001 — never crash the claim loop
@@ -712,26 +777,34 @@ class FederationDaemon:
             return
         if stage is None:
             return
-        # Reserve the fair-use slot only after a successful claim. If the
-        # reservation fails (e.g. raced between can_claim and claim), release
-        # the stage by leaving it claimed-but-unforwarded and do not consume
-        # a slot. This is conservative — a re-run will re-claim later.
-        if policy is not None and not policy.claim():
-            log.warning(
-                "FAIRUSE_RACE capability=%s — stage claimed but slot denied; "
-                "leaving stage claimed (will be retried by scheduler)",
-                capability,
-            )
-            return
+        # Reserve the fair-use credit only after a successful claim. If the
+        # reservation fails (e.g. raced between the gate and the claim), the
+        # stage is left claimed-but-unforwarded and no credit is consumed.
+        # This is conservative — a re-run will re-claim later.
+        stage_id = str(stage.get("stage_id") or "")
+        if policy is not None:
+            ok, reason = policy.claim_reasoned()
+            if not ok:
+                if reason == "rate":
+                    # the pacing limit: hold the demand with a Frist
+                    self.limit_queue.hold((key_cluster, cap_key))
+                log.warning(
+                    "FAIRUSE_RACE capability=%s — stage claimed but slot "
+                    "denied (%s); leaving stage claimed (will be retried by "
+                    "scheduler)",
+                    capability, reason,
+                )
+                return
+            # the release binding: the reply completes the credit by stage id
+            self._forward_policy_by_stage[stage_id] = policy
         resolved = self._route_for_stage(stage)
         if resolved is None:
             log.warning(
                 "claimed stage %s for %s but no routable recipient — leaving claimed",
                 stage.get("stage_id"), capability,
             )
-            # We consumed a fair-use slot for nothing — release it.
-            if policy is not None:
-                policy.release()
+            # We consumed a fair-use credit for nothing — release it.
+            self._release_forward_policy(stage_id, policy)
             return
         recipient, route = resolved
         try:
@@ -749,14 +822,235 @@ class FederationDaemon:
             message_id = None
         if message_id is not None:
             self.tasks_forwarded += 1
+            self.limit_queue.resolve((key_cluster, cap_key))
             log.info(
                 "forwarded stage %s → recipient %s via route %s (message_id=%s)",
                 stage.get("stage_id"), recipient.id, route, message_id,
             )
         else:
-            # Forward failed (unroutable mid-write) — release the slot.
-            if policy is not None:
-                policy.release()
+            # Forward failed (unroutable mid-write) — release the credit.
+            self._release_forward_policy(stage_id, policy)
+
+    def _release_forward_policy(
+        self, stage_id: str, policy: FairUse | None
+    ) -> None:
+        """Release the credit a claimed stage reserved (by stage id).
+
+        Also drops the reply-side release binding — a stage that never
+        shipped completes no credit.
+        """
+        if policy is not None:
+            policy.release()
+        if stage_id:
+            self._forward_policy_by_stage.pop(stage_id, None)
+
+    def _catalog_index(self) -> "MetadataIndex | None":
+        """The node-level catalog store (the T-114 exchange mirror)."""
+        return self.exchange.index if self.exchange is not None else None
+
+    def _claim_grant_view(
+        self, capability: str
+    ) -> tuple[str, str, "Grant | None", bool]:
+        """Resolve the grant view of a claimed capability name.
+
+        Returns ``(key_cluster, capability_key, grant, granted)``:
+
+        * a local (un-namespaced) capability → the legacy un-scoped key
+          (cluster ``""``), no grant (defaults), granted;
+        * a namespaced instance whose offer carries no grant fields →
+          legacy mode (compat, warned at import), granted;
+        * a strict grant naming this cluster → granted (with its limits);
+        * a strict grant naming someone else → ``granted=False`` (the
+          claim is blocked — no silent import).
+
+        ``grant`` is the parsed :class:`~federation.fairuse.Grant` (or
+        ``None`` when no catalog/grant information exists).
+        """
+        ns = split_namespaced(capability)
+        if ns is None:
+            return "", capability, None, True
+        cluster, raw = ns
+        catalog = self._catalog_index()
+        if catalog is None:
+            # No capability exchange wired — no grant information exists;
+            # legacy behaviour (defaults, no grant gate).
+            return cluster, raw, None, True
+        try:
+            rows = catalog.remote_offers(cluster)
+        except Exception as exc:  # noqa: BLE001 — a store failure never blocks a claim
+            log.warning("remote_offers read failed for %s: %s", cluster, exc)
+            return cluster, raw, None, True
+        entry: dict[str, Any] | None = None
+        for row in rows:
+            if str(row.get("capability") or "") == raw:
+                blob = row.get("offer")
+                entry = blob if isinstance(blob, dict) else None
+                break
+        if entry is None:
+            # Nothing mirrored for the instance (yet) — an import lag is
+            # NOT a grant violation; legacy-claim it (defaults).
+            return cluster, raw, None, True
+        grant = parse_grant(entry, capability=raw)
+        if grant is None:
+            return cluster, raw, None, True
+        if grant.strict and not grant.grants_to(self.fed_config.node_name):
+            return cluster, raw, grant, False
+        return cluster, raw, grant, True
+
+    def _local_grant(self, capability: str) -> "Grant | None":
+        """Our own offer entry's grant for ``capability`` (the mirror side).
+
+        The limits + target cluster are fields of the capability
+        description we expose — the inbound enforcement reads exactly
+        what the exchange carried out.
+        """
+        for entry in self.fed_config.offer:
+            name = MetadataIndex._offer_capability(entry)
+            if name != capability:
+                continue
+            return parse_grant(entry, capability=capability)
+        return None
+
+    def _inbound_fairuse_gate(
+        self,
+        drain_scope: str | None,
+        resolved_scope: str | None,
+        envelope: dict[str, Any],
+        capability: str,
+        path: Path,
+    ) -> str | None:
+        """The mirror-side grant/limit gate for an inbound task (T-120).
+
+        The sender is attributed by the channel's provenance; our own
+        offer entry's grant fields decide (the same fields the exchange
+        carried out). A strict grant naming another cluster is a
+        violation → the task is rejected. The T-119 axes apply: the daily
+        budget rejects hard, the rate (and the parallel cap) hold the
+        task in the bounded queue with a Frist.
+
+        Returns ``None`` when the task may pass, ``"held"`` when the
+        message id was queued, ``"skipped"`` when the task is done with
+        (rejected on the grant or the bounds).
+        """
+        if self.fairuse is None:
+            return None
+        sender = resolved_scope or drain_scope or ""
+        grant = self._local_grant(capability)
+        if sender and grant is not None and grant.strict and not grant.grants_to(sender):
+            log.warning(
+                "FAIRUSE_GRANT_VIOLATION capability=%s sender=%s target=%s — "
+                "the capability is granted to %r; the task is rejected",
+                capability, sender, grant.target, grant.target,
+            )
+            self._discard_inbox_file(path)
+            return "skipped"
+        policy = self.fairuse.for_cap(
+            sender, capability,
+            limits=(grant.limits_dict() if grant is not None else None),
+        )
+        if policy is None:
+            return None
+        block = policy.block_reason()
+        if block == "parallel":
+            # the parallel axis lives on the outbound claim loop (where the
+            # slot is released on the reply) — the mirror leg is a pure
+            # credit-per-arrival budget (T-120: credit, not slot)
+            log.debug(
+                "FAIRUSE_MIRROR capability=%s sender=%s — parallel cap not "
+                "gated on the inbound leg (no release point)",
+                capability, sender,
+            )
+            policy.bump_budget()
+            return None
+        if block is None:
+            policy.bump_budget()
+            return None
+        message_id = str(envelope.get("message_id") or "")
+        key = (sender, capability)
+        if block == "daily":
+            # hard budget → reject (the DEC: no queue for the day's end)
+            log.info(
+                "FAIRUSE_REJECTED capability=%s sender=%s reason=daily — "
+                "the daily budget is exhausted (hard cap, no queue)",
+                capability, sender or "-",
+            )
+            self._discard_inbox_file(path)
+            return "skipped"
+        # rate / parallel → hold the task (bounded queue with a Frist)
+        verdict = self.limit_queue.hold(
+            key, entry_id=message_id,
+            detail={"path": str(path), "scope": drain_scope},
+        )
+        if verdict == "overflow":
+            log.warning(
+                "FAIRUSE_REJECTED capability=%s sender=%s reason=queue-overflow "
+                "queue_key=%s — the bounded queue is at capacity; the task "
+                "is rejected",
+                capability, sender or "-", LimitQueue.format_key(key),
+            )
+            self._discard_inbox_file(path)
+            return "skipped"
+        self._fair_held[message_id] = {
+            "key": key, "path": str(path), "scope": drain_scope,
+        }
+        return "held"
+
+    def _discard_inbox_file(self, path: Path) -> None:
+        """Remove a rejected inbound task file (best effort)."""
+        try:
+            path.unlink()
+        except OSError as exc:
+            log.warning("could not remove inbox file %s: %s", path, exc)
+
+    def _fairuse_queue_sweep(self) -> int:
+        """Maintenance pass over the hold queue (the Frist + re-tries).
+
+        Expired entries (past the Frist) are dropped with a structured
+        log and their task file removed — never a silent drop. Surviving
+        held tasks are re-evaluated: when the budget fits they are
+        submitted, otherwise they keep their hold (one entry, one Frist).
+        Returns the number of queue entries that changed state.
+        """
+        expired = self.limit_queue.expire()
+        for entry in expired:
+            message_id = str(entry["entry_id"])
+            detail = self._fair_held.pop(message_id, None)
+            if detail is None:
+                # an outbound demand entry — the stage stayed with the
+                # relay; nothing else to clean up
+                continue
+            path = Path(detail["path"])
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError as exc:
+                log.warning(
+                    "could not remove expired task file %s: %s", path, exc,
+                )
+            log.info(
+                "FAIRUSE_QUEUE_EXPIRED message_id=%s queue_key=%s — the "
+                "task file was dropped after the Frist (structured reject)",
+                message_id, LimitQueue.format_key(detail["key"]),
+            )
+        changed = len(expired)
+        for message_id, detail in list(self._fair_held.items()):
+            path = Path(detail["path"])
+            if not path.is_file():
+                self._fair_held.pop(message_id, None)
+                continue
+            action = self._process_inbox_file(
+                detail["scope"], path, allow_held=True
+            )
+            if action == "held":
+                changed += 1
+                continue
+            # resolved (submitted), rejected, duplicate or skipped — the
+            # file is consumed either way; clear the hold
+            self._fair_held.pop(message_id, None)
+            if action == "submitted":
+                self.limit_queue.resolve(detail["key"], entry_id=message_id)
+            changed += 1
+        return changed
 
     def _decrypt_inbox_file(self, scope: str, raw: dict[str, Any]) -> dict[str, Any] | None:
         """Decrypt an inbox file body if it is a ciphertext envelope.
@@ -837,13 +1131,14 @@ class FederationDaemon:
         return inner
 
     def _process_inbox_file(
-        self, drain_scope: str | None, path: Path
+        self, drain_scope: str | None, path: Path, *, allow_held: bool = False
     ) -> str | None:
         """Process a single inbox file. Returns the action taken or ``None``.
 
         Actions: ``"submitted"`` (forward → local task), ``"completed"``
         (reply → complete our stage), ``"duplicate"`` (replay),
-        ``"skipped"``. Removes the file once processed.
+        ``"held"`` (queued: the fair-use budget exhausted — the file stays
+        until the sweep resolves or the Frist expires it), ``"skipped"``.
 
         ``drain_scope`` is the attribute the channel gives us: the recipient
         id for the legacy per-recipient dirs, ``"_self"`` for the listener
@@ -853,10 +1148,22 @@ class FederationDaemon:
         T-102: replay dedupe uses the TTL-pruned :class:`ReplayGuard`.
         Encrypted inbox files are decrypted via :meth:`_decrypt_inbox_file`
         when a Crypto is configured for the resolved scope.
+        ``allow_held=True`` is the fair-use sweep's retry leg: the held
+        check is bypassed (the file is being re-evaluated), the replay
+        guard stays skipped for the already-registered message.
         """
         raw = _read_json(path)
         if raw is None:
             return "skipped"
+        message_id_probe = (
+            str(raw.get("message_id") or "") if isinstance(raw, dict) else ""
+        )
+        # T-116/T-120: a held (queued) task file stays in the inbox until the
+        # budget fits or the Frist expires; the drain skips it, the sweep
+        # re-evaluates it (``allow_held``).
+        if message_id_probe and message_id_probe in self._fair_held and not allow_held:
+            return "held"
+        retry_held = allow_held and message_id_probe in self._fair_held
         scope = self._correlation_scope(drain_scope, raw if isinstance(raw, dict) else {})
         envelope = self._decrypt_inbox_file(scope, raw)
         if envelope is None:
@@ -864,6 +1171,7 @@ class FederationDaemon:
                 path.unlink()
             except OSError:
                 pass
+            self._fair_held.pop(message_id_probe, None)
             return "skipped"
         message_id = str(envelope.get("message_id") or "")
         if not message_id:
@@ -871,12 +1179,15 @@ class FederationDaemon:
             return "skipped"
         # Replay dedupe (T-102: TTL-pruned ReplayGuard). T-103 adds a durable
         # ``mark_processed`` flag as a crash-recoverable second layer.
-        if not self.replay_guard.check_and_add(message_id):
+        # A held-then-retried message consumed its guard slot on the first
+        # pass — the retry must not fall through as a duplicate.
+        if not retry_held and not self.replay_guard.check_and_add(message_id):
             log.info("duplicate message_id=%s — ignoring", message_id)
             try:
                 path.unlink()
             except OSError:
                 pass
+            self._fair_held.pop(message_id, None)
             return "duplicate"
 
         direction = str(envelope.get("direction") or "")
@@ -969,6 +1280,14 @@ class FederationDaemon:
             # Remote sent us a task → re-submit as a normal task into our
             # own relay. The remote's stage_id rides in ``remote_task_id``
             # so a later result can correlate back.
+            # T-116/T-120: the mirror-side gate — the exposed grant's
+            # target is enforced, its limits applied (hold with a Frist on
+            # rate/parallel, hard reject on the daily budget).
+            gate_action = self._inbound_fairuse_gate(
+                drain_scope, resolved_scope, envelope, capability, path,
+            )
+            if gate_action is not None:
+                return gate_action
             try:
                 submit_payload = dict(payload)
                 # Carry the origin correlation through the local relay so
@@ -1074,9 +1393,18 @@ class FederationDaemon:
                                 lc.completed()
                             except Exception:  # noqa: BLE001
                                 pass
-                        # Fair-use release (T-099): the forwarded task is
-                        # done — free its parallel slot.
-                        rel_policy = self.fairuse.for_cap(capability)
+                        # Fair-use release (T-099 + T-116): the forwarded
+                        # task is done — free the credit its claim reserved.
+                        # The stage binding names the exact policy (the
+                        # claimed key) — a reply for a namespaced claim
+                        # releases the same (cluster, capability) budget.
+                        rel_policy = self._forward_policy_by_stage.pop(
+                            remote_task_id, None
+                        )
+                        if rel_policy is None:
+                            # compat fallback: a policy registered under the
+                            # (legacy) capability name
+                            rel_policy = self.fairuse.for_cap(capability)
                         if rel_policy is not None:
                             rel_policy.release()
                         action = "completed"
@@ -1381,6 +1709,11 @@ class FederationDaemon:
             "pending_replies": sum(
                 len(v) for v in self._forwarded_stages.values()
             ),
+            # T-116/T-120: enforcement + hold-queue visibility (S-10).
+            "fairuse": {
+                "enforce": bool(self.fairuse.enforce),
+                "queued": self.limit_queue.snapshot(),
+            },
             "lifecycle": {
                 "tracked": len(self.lifecycle),
                 "queued": self.lifecycle.count_in_state(MessageState.QUEUED),
@@ -1840,8 +2173,10 @@ class FederationDaemon:
         The import view of the exchange's remote catalog: one heartbeat entry
         per mirrored offer whose pin is ``pinned`` —
         ``{"name": "federation:<cluster_id>:<capability>", "claimable": True}``.
-        Drifted instances (pin ``invalid``) are absent — the instance is
-        dead until the pinned form returns on a fresh exchange. Requires the
+        Two visibility rules: drift instances (pin ``invalid``) are absent —
+        dead until the pinned form returns on a fresh exchange — and strict
+        grants that do not name this cluster are absent (T-116: not granted
+        → not claimable, the mirror itself stays verbatim). Requires the
         capability exchange wired (the import path owns the catalog store).
         """
         if self.exchange is None or self.exchange.index is None:
@@ -1856,6 +2191,16 @@ class FederationDaemon:
             if row.get("state") != MetadataIndex.PIN_PINNED:
                 continue
             if not row.get("cluster_id") or not row.get("capability"):
+                continue
+            # T-116: a strict grant that names another cluster is never
+            # claimable (no silent import); missing grant fields = legacy
+            # (compat, claimed at the default limits).
+            grant = parse_grant(row.get("offer"), capability=str(row["capability"]))
+            if (
+                grant is not None
+                and grant.strict
+                and not grant.grants_to(self.fed_config.node_name)
+            ):
                 continue
             out.append(
                 {
@@ -2156,6 +2501,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     forward_caps = _default_forward_caps(fed_config)
+    # T-121: the fair-use budget persists in the node-level state.db (the
+    # same store as the catalog mirrors) and enforcement is ON by default
+    # (the explicit-off escape hatch is ``federation.fairuse.enforce``).
+    from federation.fairuse import FairUseRegistry as _FairUseRegistry
+
+    fairuse_registry = _FairUseRegistry(
+        enforce=fed_config.fairuse.enforce,
+        counters=pairing_store,
+    )
     daemon = FederationDaemon(
         client,
         cfg,
@@ -2171,6 +2525,7 @@ def main(argv: list[str] | None = None) -> int:
         crypto_factory=make_recipient_crypto_factory(
             local_sk=identity_sk, pairing=pairing, sign_seed=signing_seed
         ),
+        fairuse_registry=fairuse_registry,
     )
     daemon.run()
     return 0

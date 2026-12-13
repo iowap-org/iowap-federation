@@ -1407,18 +1407,31 @@ def test_main_dual_reads_legacy_peers_into_recipients(monkeypatch, tmp_path):
 # Fair-Use integration (T-099)
 # --------------------------------------------------------------------- #
 
-def test_fairuse_not_enforced_by_default(fake_client, fed_config, isolated_fs):
-    """No registry → no gating; all claims succeed (regression guard)."""
+def test_fairuse_enforced_by_default(fake_client, fed_config, isolated_fs):
+    """T-121 (SPEC S-10): enforcement is ON by default — the old
+    ``enforce=False`` default is retired. With no registry injected, the
+    default limits gate: 2 parallel slots, then the 3rd concurrent claim
+    is not even attempted (the stage stays with the relay)."""
     register(isolated_fs, "http")
     d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
-    for i in range(5):
+    # No registry injected → the daemon wires the default registry (on).
+    assert d.fairuse.enforce is True
+    for i in range(2):
         fake_client._claims = [
             {"stage_id": f"st-{i}", "task_id": f"tk-{i}", "capability": "image.gen",
              "payload": {"prompt": "cat"}}
         ]
         d._claim_and_forward("image.gen")
-    assert len(fake_client.claim_calls) == 5
-    assert d.tasks_forwarded == 5
+    assert len(fake_client.claim_calls) == 2
+    assert d.tasks_forwarded == 2
+    # the 3rd claim is gated by the default parallel cap
+    fake_client._claims = [
+        {"stage_id": "st-2", "task_id": "tk-2", "capability": "image.gen",
+         "payload": {}}
+    ]
+    d._claim_and_forward("image.gen")
+    assert fake_client.claim_calls == ["image.gen", "image.gen"]  # no 3rd attempt
+    assert d.tasks_forwarded == 2
 
 
 def test_fairuse_blocks_claim_when_parallel_exhausted(
@@ -1428,7 +1441,7 @@ def test_fairuse_blocks_claim_when_parallel_exhausted(
     from federation.fairuse import FairUse, FairUseRegistry
 
     pol = FairUse(
-        "image.gen", max_parallel=1, max_daily=50, state_dir=isolated_fs,
+        "image.gen", max_parallel=1, max_daily=50,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
     register(isolated_fs, "http")
@@ -1462,7 +1475,7 @@ def test_fairuse_releases_slot_on_reply_completion(
     from federation.fairuse import FairUse, FairUseRegistry
 
     pol = FairUse(
-        "image.gen", max_parallel=1, max_daily=50, state_dir=isolated_fs,
+        "image.gen", max_parallel=1, max_daily=50,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
     register(isolated_fs, "http")
@@ -1516,7 +1529,7 @@ def test_fairuse_daily_cap_blocks_after_n(
     from federation.fairuse import FairUse, FairUseRegistry
 
     pol = FairUse(
-        "image.gen", max_parallel=50, max_daily=2, state_dir=isolated_fs,
+        "image.gen", max_parallel=50, max_daily=2,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
     register(isolated_fs, "http")
@@ -1549,7 +1562,7 @@ def test_fairuse_slot_released_when_gate_fails(
     from federation.fairuse import FairUse, FairUseRegistry
 
     pol = FairUse(
-        "image.gen", max_parallel=50, max_daily=50, state_dir=isolated_fs,
+        "image.gen", max_parallel=50, max_daily=50,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
     d = make_daemon(fake_client, fed_config, isolated_fs)  # no transports registered

@@ -106,6 +106,32 @@ class Recipient:
 
 
 @dataclass
+class FairUseConfig:
+    """Fair-use gate configuration (T-116/T-121 — SPEC S-9/S-10).
+
+    ``enforce`` defaults to **on** (the decision of 2026-10-22: the
+    FedNode HAS a DB and the Fair-Use must be wired in). ``explicit`` is
+    set by the loader when the ``federation.fairuse`` section exists —
+    the daemon warns on the implicit default so an old config knows the
+    enforcement behaviour changed.
+    """
+
+    enforce: bool = True
+    #: The queue Frist, seconds (DEC 2026-10-22/23: "wenn … innerhalb von
+    #: zeit X dran kommen kann → reject").
+    queue_seconds: float = 3600.0
+    #: The queue capacity per (cluster, capability) key.
+    queue_capacity: int = 16
+    explicit: bool = False
+
+    def __post_init__(self) -> None:
+        if self.queue_seconds <= 0:
+            raise ValueError("fairuse.queue_seconds must be > 0")
+        if self.queue_capacity < 1:
+            raise ValueError("fairuse.queue_capacity must be >= 1")
+
+
+@dataclass
 class NodeConfig:
     """Resolved Federation Node configuration."""
 
@@ -129,6 +155,8 @@ class NodeConfig:
     # envelopes are rejected instead of dual-read (the transition is over).
     # Default False: the dual-read transition (accept v:1 with a warning).
     envelope_v2_only: bool = False
+    # T-116/T-121: the fair-use gate (enforcement + queue bounds).
+    fairuse: FairUseConfig = field(default_factory=FairUseConfig)
 
     def recipient(self, recipient_id: str) -> Recipient:
         for r in self.recipients:
@@ -236,6 +264,20 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
             )
         )
 
+    # -- fair-use gate (T-116/T-121) --------------------------------------- #
+    fairuse_raw = fed_section.get("fairuse", {})
+    if fairuse_raw and not isinstance(fairuse_raw, dict):
+        raise ValueError(
+            "federation.fairuse must be a mapping "
+            "(enforce / queue_seconds / queue_capacity)"
+        )
+    fairuse = FairUseConfig(
+        enforce=bool(fairuse_raw.get("enforce", True)),
+        queue_seconds=float(fairuse_raw.get("queue_seconds", 3600.0)),
+        queue_capacity=int(fairuse_raw.get("queue_capacity", 16)),
+        explicit=bool(fairuse_raw),
+    )
+
     return NodeConfig(
         node_name=raw.get("node_name", "federation"),
         offer=list(offer),
@@ -244,5 +286,6 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         legacy_peer_tokens=legacy_tokens,
         # T-111: v2-only enforcement (rejects v:1 envelopes on receive).
         envelope_v2_only=bool(fed_section.get("envelope_v2_only") or False),
+        fairuse=fairuse,
     )
 

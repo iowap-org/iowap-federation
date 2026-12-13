@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ import pytest
 
 from federation import paths as fed_paths
 from federation.config import NodeConfig, Recipient
-from federation.fairuse import FairUse, FairUseRegistry
+from federation.fairuse import FairUse, FairUseRegistry, day_window_key
 from federation.federation_node import FederationDaemon
 from federation.index import (
     MetadataIndex,
@@ -417,23 +418,29 @@ def test_sync_one_transport_advances_index_to_sent_for_accepted(
 
 
 # --------------------------------------------------------------------- #
-# FairUse: index-backed count_today gates claims
+# FairUse: the durable counter store (T-121 — one budget in state.db)
 # --------------------------------------------------------------------- #
 
-def test_fairuse_index_backed_daily_cap_blocks(fake_client, fed_config, isolated_fs, idx):
-    """When an index is wired, count_today reads from it (not the file)."""
+def test_fairuse_counter_store_backs_the_daily_cap(
+    fake_client, fed_config, isolated_fs, idx,
+):
+    """T-121: the daemon's fair-use budget is read from the durable
+    ``fairuse_counters`` store — a claim consumed elsewhere (another
+    process, an earlier registry) still gates this daemon."""
     pol = FairUse(
         "image.gen", max_parallel=50, max_daily=2,
-        state_dir=isolated_fs, index=idx, remote="fed-b",
+        counters=idx,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
     d = make_daemon(
         fake_client, fed_config, isolated_fs, idx,
         fairuse_registry=reg,
     )
-    # seed the index with 2 forwarded messages created today (so count_today == 2)
-    idx.insert("m-1", state=MessageState.QUEUED, capability="image.gen", remote="fed-b")
-    idx.insert("m-2", state=MessageState.QUEUED, capability="image.gen", remote="fed-b")
+    # seed the budget store with 2 credits (as a prior forward run left it
+    # — the local claim keeps the un-scoped legacy key: cluster "")
+    today = day_window_key(datetime.now(timezone.utc))
+    idx.bump_fairuse_window("", "image.gen", today)
+    idx.bump_fairuse_window("", "image.gen", today)
     assert pol.daily_count == 2
 
     # a 3rd claim must be gated by the daily cap (no client.claim call)
@@ -445,17 +452,20 @@ def test_fairuse_index_backed_daily_cap_blocks(fake_client, fed_config, isolated
     assert d.tasks_forwarded == 0
 
 
-def test_fairuse_without_index_uses_file_counter(
+def test_fairuse_without_a_store_counts_in_process(
     fake_client, fed_config, isolated_fs, idx
 ):
-    """No index → the per-day file counter is the source (regression guard)."""
-    pol = FairUse("image.gen", max_parallel=50, max_daily=2, state_dir=isolated_fs)
+    """No store → the in-process window counters are the source
+    (unit-scope budgets only; never a JSON file)."""
+    pol = FairUse("image.gen", max_parallel=50, max_daily=2)
     assert pol.daily_count == 0
     pol.claim()
     pol.claim()
     assert pol.daily_count == 2
     # 3rd is gated
     assert pol.claim() is False
+    # the counters table stays untouched (no file, no store rows)
+    assert idx.fairuse_rows("", "image.gen") == []
 
 
 # --------------------------------------------------------------------- #

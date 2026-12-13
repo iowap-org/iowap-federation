@@ -153,6 +153,8 @@ class TestPinStore:
                 "capability": "image.mflux",
                 "name": "federation:fed-a:image.mflux",
                 "schema_hash": "hash-1",
+                "offer": {"name": "image.mflux", "fed": True,
+                          "schema_hash": "hash-1"},
                 "state": "pinned",
             }
         ]

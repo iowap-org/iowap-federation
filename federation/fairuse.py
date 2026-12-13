@@ -1,122 +1,247 @@
-"""Fair-Use Policy enforcement (T-099).
+"""Fair-Use Policy enforcement (T-099) + Grants & bilateral fair-use
+(T-116/T-119/T-120/T-121 — SPEC S-9/S-10).
 
-Enforces per-subscription ``max_parallel`` / ``max_daily`` limits in the
-Federation Daemon before a stage is claimed and forwarded to a remote peer.
+The fair-use budget is a **credit budget** per ``(cluster, capability,
+window)`` — NOT a parallel slot ("one task per hour" = one *start* per
+hour, DECISIONS 2026-10-21). The budget key is the **Grant-Key**:
+``(cluster, capability)`` — a route or transport NEVER enters the key,
+so a transport change cannot open a second budget (DEC 2026-10-22).
 
-Contracts (from the master plan):
+Windows (T-119) — decided overrun semantics (DEC 2026-10-22/23):
 
-* ``FairUse(capability, max_parallel=2, max_daily=50)``.
-* ``can_claim() -> bool`` — respects current in-flight count + today's count.
-* ``claim()`` / ``release()`` — track parallel in-flight slots.
-* ``check_daily() -> bool`` — daily cap against a daily counter.
-* Reject claim when over limit; log a structured ``FAIRUSE_REJECTED`` event.
+* ``day:<YYYY-MM-DD>`` (UTC) — the **hard** daily budget → exceeded means
+  **reject**;
+* ``rate:<YYYY-MM-DDTHH:MM>`` (UTC minute) — the **pacing** limit
+  (``max_rate_per_min``) → exceeded means **queue** with a Frist
+  (:class:`LimitQueue`); the queue itself is bounded (capacity + Frist) —
+  overflow or expiry means **reject**.
 
-Persistence: the daily counter is persisted in a small JSON file
-``<state_dir>/<capability>/daily/<YYYY-MM-DD>.json`` so a daemon restart does
-not reset the daily budget mid-day. T-103 will replace/augment this with the
-SQLite metadata index; until then a per-day file is sufficient and cheap.
-The in-flight counter is purely in-memory (a crashed in-flight task is
-re-claimed on restart, so no persistence needed).
+Persistence (T-121 — SPEC S-10): the budget lives in the node's
+``state.db`` (``fairuse_counters``, see :mod:`federation.index`) — the
+loose per-day JSON files are gone; the store is the single source of
+truth. Without a store the counters stay in-process (unit tests), never
+a second durable format.
 
-Thread-safety: the daemon calls ``claim``/``release`` from multiple threads
-(claim loop vs. inbox/reply loop). All mutating methods hold an internal
-``threading.Lock``.
+Grants (T-116/T-120): the limits ride as fields of the **capability
+description** (verbatim through the T-114 exchange mirror) —
+``parse_grant`` reads ``target_cluster`` plus the limit axes. The
+grant-key ``(cluster, capability)`` is exactly the import instance key
+(T-117 contract). Enforcement follows visibility: the offering server
+declares, the consuming node gates the outbound claim and the offering
+node mirrors the enforcement on inbound tasks.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import tempfile
 import threading
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from federation.index import MetadataIndex
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable
 
 log = logging.getLogger("federation.fairuse")
 
 # Default limits (plan contracts).
 DEFAULT_MAX_PARALLEL = 2
 DEFAULT_MAX_DAILY = 50
+#: T-119: the pacing axis; ``0`` = unbounded (the rate binds only where a
+#: grant or config declares it).
+DEFAULT_MAX_RATE_PER_MIN = 0
+
+# Overrun semantics (DEC 2026-10-22/23) — the reason strings.
+REASON_DAILY = "daily"
+REASON_RATE = "rate"
+REASON_PARALLEL = "parallel"
+
+#: The default queue Frist (seconds) and capacity
+#: (DEC 2026-10-22/23: "wenn queue überläuft oder das task nicht innerhalb
+#: von zeit X dran kommen kann → reject").
+DEFAULT_QUEUE_SECONDS = 3600.0
+DEFAULT_QUEUE_CAPACITY = 16
+
+#: The grant fields of the capability description (T-116/T-120; the
+#: T-243 server-side contract reads the same names). ``target_cluster``
+#: names the consuming cluster; the axes are the T-119 limits.
+GRANT_FIELDS = ("target_cluster", "max_rate_per_min", "max_daily", "max_parallel")
+_LIMIT_AXES = ("max_rate_per_min", "max_daily", "max_parallel")
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _today_key(now: datetime | None = None) -> str:
-    """UTC date key used for the daily counter file (``YYYY-MM-DD``).
+def day_window_key(now: datetime | None = None) -> str:
+    """UTC daily window key (``day:<YYYY-MM-DD>``) for the hard budget."""
+    return "day:" + (now or _utcnow()).strftime("%Y-%m-%d")
 
-    UTC is used so the daily budget is independent of the host's timezone —
-    a forwarded task is a remote concern, the boundary should be stable.
+
+def rate_window_key(now: datetime | None = None) -> str:
+    """UTC minute window key (``rate:<YYYY-MM-DDTHH:MM>``) for the pacing
+    limit. Same clock, same semantics as the daily bucket (UTC) so the
+    rate cannot drift against the day."""
+    return "rate:" + (now or _utcnow()).strftime("%Y-%m-%dT%H:%M")
+
+
+# --------------------------------------------------------------------------- #
+# Grants — the fields of the capability description (T-116/T-120)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class Grant:
+    """The grant part of a capability description (offer entry).
+
+    ``target is None`` (no grant fields at all) = a legacy expose-only
+    entry (T-116 ``fed: true`` without limits): used at default limits,
+    warned (alt-config compatibility). ``strict`` = the entry carries
+    grant fields — then ``target`` names THE consuming cluster the grant
+    is for; every other cluster is not granted.
     """
-    return (now or _utcnow()).strftime("%Y-%m-%d")
+
+    capability: str = ""
+    target: str | None = None
+    max_rate_per_min: int | None = None
+    max_daily: int | None = None
+    max_parallel: int | None = None
+
+    @property
+    def strict(self) -> bool:
+        """True when the entry carries ANY grant field."""
+        return self.target is not None or any(
+            axis is not None
+            for axis in (self.max_rate_per_min, self.max_daily, self.max_parallel)
+        )
+
+    def grants_to(self, cluster: str) -> bool:
+        """Is ``cluster`` (the consuming side) allowed to use this offer?
+
+        Legacy entries (no grant fields) grant everyone (compat); a strict
+        grant grants exactly its named target cluster.
+        """
+        if not self.strict:
+            return True
+        return bool(self.target is not None and self.target == cluster)
+
+    def limits_dict(self) -> dict[str, int]:
+        """The declared limit axes (absent axes are omitted)."""
+        out: dict[str, int] = {}
+        for name, value in (
+            ("max_rate_per_min", self.max_rate_per_min),
+            ("max_daily", self.max_daily),
+            ("max_parallel", self.max_parallel),
+        ):
+            if value is not None:
+                out[name] = value
+        return out
 
 
-def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
-    """Write ``obj`` as JSON to ``path`` atomically: tmp file + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(
-        prefix=f".tmp_{path.stem}_", dir=str(path.parent), suffix=".json"
-    )
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(obj, f)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+def parse_grant(entry: Any, capability: str = "") -> Grant | None:
+    """Parse the grant fields of an offer entry (verbatim, leniently).
 
-
-def _read_json(path: Path) -> dict[str, Any] | None:
-    try:
-        return json.loads(path.read_text())
-    except (json.JSONDecodeError, OSError):
+    Returns ``None`` for non-dict entries. Invalid limit values are treated
+    as absent (the description rides verbatim; a broken field never raises).
+    """
+    if not isinstance(entry, dict):
         return None
 
+    def _int(key: str) -> int | None:
+        value = entry.get(key)
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            log.debug(
+                "grant field %r is not an int (%r) — treated as absent",
+                key, value,
+            )
+            return None
+
+    target = entry.get("target_cluster")
+    if target is not None:
+        target = str(target)
+    return Grant(
+        capability=capability,
+        target=target,
+        max_rate_per_min=_int("max_rate_per_min"),
+        max_daily=_int("max_daily"),
+        max_parallel=_int("max_parallel"),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Window counters — the budget store
+# --------------------------------------------------------------------------- #
+
+
+def _prune_keys_below(keys: Iterable[str], current: str) -> list[str]:
+    """Keys (of the same prefix kind) that ended before ``current``."""
+    kind = current.split(":", 1)[0] + ":"
+    return [k for k in keys if k.startswith(kind) and k < current]
+
+
+class MemoryFairUseCounters:
+    """In-process window counters (the no-store fallback for unit tests).
+
+    Mirrors the ``MetadataIndex`` counter surface — never a durable
+    format, never a file.
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[tuple[str, str, str], int] = {}
+        self._lock = threading.Lock()
+
+    def bump_fairuse_window(
+        self, cluster: str, capability: str, window_key: str, *, amount: int = 1
+    ) -> int:
+        with self._lock:
+            key = (cluster, capability, window_key)
+            self._counts[key] = self._counts.get(key, 0) + amount
+            count = self._counts[key]
+            keys = [k[2] for k in self._counts]      # the window keys
+            for stale in _prune_keys_below(keys, window_key):
+                for k in [k for k in self._counts if k[2] == stale]:
+                    self._counts.pop(k, None)
+            return count
+
+    def fairuse_window_count(
+        self, cluster: str, capability: str, window_key: str
+    ) -> int:
+        with self._lock:
+            return self._counts.get((cluster, capability, window_key), 0)
+
+
+# --------------------------------------------------------------------------- #
+# FairUse — one policy per (cluster, capability)
+# --------------------------------------------------------------------------- #
 
 class FairUse:
-    """Enforces ``max_parallel`` and ``max_daily`` for one capability.
+    """Enforces the credit budget for one grant key.
 
-    One ``FairUse`` instance per forwarded capability. The daemon keeps a
-    ``dict[str, FairUse]`` keyed by capability name and consults it before
-    calling ``client.claim(capability)``.
+    One instance per forwarded (cluster, capability). ``cluster`` is the
+    Grant-Key's cluster side: on the consuming node it is the remote
+    cluster whose capability is imported; on the mirror (offering) side it
+    is the consuming remote cluster. ``cluster=""`` is the legacy
+    un-scoped form of a local capability.
 
-    Parameters
-    ----------
-    capability:
-        The capability name this policy guards (e.g. ``"image.gen@fed-b"``).
-    max_parallel:
-        Maximum number of concurrently in-flight (claimed, not yet
-        completed) forwards. ``0`` means unbounded.
-    max_daily:
-        Maximum number of forwards per UTC day. ``0`` means unbounded.
-    state_dir:
-        Root directory for persisted daily counters. Defaults to
-        ``~/.relay/federation/fairuse``. Each capability gets its own
-        ``<state_dir>/<safe_capability>/daily/<YYYY-MM-DD>.json`` file.
-    clock:
-        Optional callable returning a ``datetime`` (UTC). Injected in tests
-        to advance the day without ``time.sleep``. Defaults to ``_utcnow``.
+    Claim order (T-119 (d)): daily budget first (hard → reject), then the
+    minute rate (pacing → queue), then the parallel cap.
+
+    ``counters`` — the durable store (``MetadataIndex``); ``None`` uses an
+    in-process counter set (unit tests only).
     """
 
     def __init__(
         self,
         capability: str,
         *,
+        cluster: str = "",
         max_parallel: int = DEFAULT_MAX_PARALLEL,
         max_daily: int = DEFAULT_MAX_DAILY,
-        state_dir: Path | str | None = None,
-        clock: "Any" = None,
-        index: "MetadataIndex | None" = None,
-        remote: str | None = None,
+        max_rate_per_min: int = DEFAULT_MAX_RATE_PER_MIN,
+        clock: Any = None,
+        counters: Any = None,
     ) -> None:
         if not capability:
             raise ValueError("capability must be non-empty")
@@ -124,190 +249,169 @@ class FairUse:
             raise ValueError("max_parallel must be >= 0")
         if max_daily < 0:
             raise ValueError("max_daily must be >= 0")
+        if max_rate_per_min < 0:
+            raise ValueError("max_rate_per_min must be >= 0")
         self.capability = capability
+        self.cluster = cluster or ""
         self.max_parallel = max_parallel
         self.max_daily = max_daily
-
-        if state_dir is None:
-            state_dir = Path.home() / ".relay" / "federation" / "fairuse"
-        self.state_dir = Path(state_dir)
-        # Filesystem-safe capability path component. Keep it readable but
-        # replace path separators / characters that confuse directories.
-        safe = "".join(c if c.isalnum() or c in "._-@" else "_" for c in capability)
-        safe = safe or "_"
-        self._cap_dir = self.state_dir / safe / "daily"
+        self.max_rate_per_min = max_rate_per_min
 
         self._clock = clock or _utcnow
         self._lock = threading.Lock()
         self._in_flight = 0
-        self._daily_count = 0
-        self._daily_key = _today_key(self._clock())
-        # Load today's persisted counter (if any) so a restart continues
-        # the day's budget rather than resetting it.
-        self._daily_count = self._load_daily(self._daily_key)
-        # T-103: optional SQLite index backing for the daily counter. When
-        # wired, ``check_daily``/``claim`` consult the durable
-        # ``count_today`` from the index instead of the per-day file — a
-        # crash mid-day does not lose the budget, and the count covers
-        # every forwarded message across daemon restarts. ``remote`` scopes
-        # the count to one peer (the index is per-remote by default).
-        self._index = index
-        self._remote = remote
+        # T-121: one budget store — state.db when wired, in-process
+        # counters otherwise (never a JSON file).
+        self._counters = counters if counters is not None else MemoryFairUseCounters()
 
     # ------------------------------------------------------------------ #
-    # Persistence helpers
+    # window reads
     # ------------------------------------------------------------------ #
+
+    def _window_count(self, window_key: str) -> int:
+        try:
+            return self._counters.fairuse_window_count(
+                self.cluster, self.capability, window_key
+            )
+        except Exception as exc:  # noqa: BLE001 — a store failure never crashes the gate
+            log.debug(
+                "window read failed for %s/%s: %s",
+                self.cluster, self.capability, exc,
+            )
+            return 0
+
+    def _bump(self, window_key: str) -> int:
+        try:
+            return int(
+                self._counters.bump_fairuse_window(
+                    self.cluster, self.capability, window_key
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "window bump failed for %s/%s (%s): %s — the budget does "
+                "not count this claim durably",
+                self.cluster, self.capability, window_key, exc,
+            )
+            return 0
 
     @property
-    def _daily_path(self) -> Path:
-        return self._cap_dir / f"{self._daily_key}.json"
+    def daily_count(self) -> int:
+        """The current UTC day's budget count for this grant key."""
+        return self._window_count(day_window_key(self._clock()))
 
-    def _load_daily(self, key: str) -> int:
-        path = self._cap_dir / f"{key}.json"
-        data = _read_json(path)
-        if not data:
-            return 0
-        try:
-            return int(data.get("count", 0))
-        except (TypeError, ValueError):
-            return 0
+    @property
+    def rate_count(self) -> int:
+        """The current UTC minute's count for this grant key."""
+        return self._window_count(rate_window_key(self._clock()))
 
-    def _persist_daily(self, key: str, count: int) -> None:
-        path = self._cap_dir / f"{key}.json"
-        _atomic_write_json(
-            path,
-            {
-                "capability": self.capability,
-                "date": key,
-                "count": count,
-                "updated_at": self._clock().isoformat(),
-            },
-        )
+    def _block_reason_locked(self) -> str | None:
+        today = self._window_count(day_window_key(self._clock()))
+        if self.max_daily != 0 and today >= self.max_daily:
+            return REASON_DAILY
+        if self.max_rate_per_min != 0:
+            rate = self._window_count(rate_window_key(self._clock()))
+            if rate >= self.max_rate_per_min:
+                return REASON_RATE
+        if self.max_parallel != 0 and self._in_flight >= self.max_parallel:
+            return REASON_PARALLEL
+        return None
 
-    def _rollover_if_needed(self) -> None:
-        """Roll the in-memory daily counter + key when the UTC day changes.
+    def block_reason(self) -> str | None:
+        """Why a claim would fail right now, without mutating anything.
 
-        Called under ``self._lock``. On rollover the previous day's file is
-        left in place (it is the historical record; T-103 may archive it).
+        ``daily`` / ``rate`` / ``parallel`` / ``None`` — the caller decides
+        the overrun action (reject vs queue) per the DEC semantics.
         """
-        key = _today_key(self._clock())
-        if key != self._daily_key:
-            self._daily_key = key
-            self._daily_count = self._load_daily(key)
-
-    def _today_count(self) -> int:
-        """Return today's forward count for this capability.
-
-        T-103: when an index is wired, the durable ``count_today`` from the
-        index supersedes the in-memory/file counter (it counts every
-        indexed message created today, surviving restarts and counting
-        across threads). Falls back to the in-memory counter on error or
-        when no index is configured. Called under ``self._lock``.
-        """
-        if self._index is not None:
-            try:
-                return self._index.count_today(
-                    remote=self._remote, capability=self.capability
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.debug(
-                    "index count_today failed for %s: %s — using in-memory",
-                    self.capability, exc,
-                )
-        return self._daily_count
+        with self._lock:
+            return self._block_reason_locked()
 
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
 
     def check_daily(self) -> bool:
-        """Return ``True`` if the daily cap is not yet exhausted.
-
-        ``max_daily == 0`` means unbounded. T-103: when an index is wired
-        the count is read from the durable SQLite index.
-        """
+        """Return ``True`` if the daily budget is not yet exhausted."""
         with self._lock:
-            self._rollover_if_needed()
             if self.max_daily == 0:
                 return True
-            return self._today_count() < self.max_daily
+            return self._window_count(day_window_key(self._clock())) < self.max_daily
 
     def can_claim(self) -> bool:
-        """Return ``True`` iff a new claim fits both the parallel and daily caps.
+        """Return ``True`` iff a new claim fits daily, rate and parallel.
 
-        Does **not** mutate state — call ``claim()`` to actually reserve a
-        slot. Used by the daemon to decide whether to call ``client.claim()``.
+        Does **not** mutate state — call ``claim()`` to actually reserve.
         """
         with self._lock:
-            self._rollover_if_needed()
-            if self.max_daily != 0 and self._today_count() >= self.max_daily:
-                return False
-            if self.max_parallel != 0 and self._in_flight >= self.max_parallel:
-                return False
-            return True
+            return self._block_reason_locked() is None
 
-    def claim(self) -> bool:
-        """Reserve an in-flight + daily slot.
+    def claim_reasoned(self) -> tuple[bool, str | None]:
+        """Reserve one credit; return ``(ok, reason)``.
 
-        Returns ``True`` on success, ``False`` if either cap is exhausted. On
-        rejection a structured ``FAIRUSE_REJECTED`` event is logged with the
-        reason (``parallel`` or ``daily``) and the current counters.
-
-        Idempotency: this is *not* idempotent — each successful ``claim()``
-        consumes one daily + one parallel slot. Pair with exactly one
-        ``release()`` when the forward completes (or the stage is abandoned).
-
-        T-103: when an index is wired the daily check uses the durable
-        ``count_today``; the in-memory file counter is still incremented so
-        a non-index ``check_daily`` path stays consistent if the index is
-        later removed.
+        Reasons follow the DEC 2026-10-22/23 semantics: ``daily`` = the
+        hard budget (reject), ``rate`` = pacing (the caller queues),
+        ``parallel`` = concurrent cap (the caller defers). On success the
+        rate AND day windows are credited and the in-flight slot reserved.
         """
         with self._lock:
-            self._rollover_if_needed()
-            reason: str | None = None
-            today = self._today_count() if self.max_daily != 0 else 0
-            if self.max_daily != 0 and today >= self.max_daily:
-                reason = "daily"
-            elif self.max_parallel != 0 and self._in_flight >= self.max_parallel:
-                reason = "parallel"
+            reason = self._block_reason_locked()
             if reason is not None:
                 log.info(
-                    "FAIRUSE_REJECTED capability=%s reason=%s in_flight=%d "
-                    "daily_count=%d max_parallel=%d max_daily=%d",
-                    self.capability, reason, self._in_flight, today,
-                    self.max_parallel, self.max_daily,
+                    "FAIRUSE_REJECTED capability=%s cluster=%s reason=%s "
+                    "in_flight=%d daily_count=%d max_daily=%d — grant-key=%s",
+                    self.capability, self.cluster, reason, self._in_flight,
+                    self._window_count(day_window_key(self._clock())),
+                    self.max_daily, self.grant_key,
                 )
-                return False
+                return (False, reason)
             self._in_flight += 1
-            self._daily_count += 1
-            self._persist_daily(self._daily_key, self._daily_count)
+            self._bump_budget_locked()
             log.debug(
-                "FAIRUSE_CLAIM capability=%s in_flight=%d daily_count=%d",
-                self.capability, self._in_flight, self._daily_count,
+                "FAIRUSE_CLAIM capability=%s cluster=%s in_flight=%d "
+                "rate_count=%d",
+                self.capability, self.cluster, self._in_flight,
+                self._window_count(rate_window_key(self._clock())),
             )
-            return True
+            return (True, None)
+
+    def _bump_budget_locked(self) -> tuple[int, int]:
+        """Credit the claim to BOTH windows (rate + day); return counts."""
+        rate_count = self._bump(rate_window_key(self._clock()))
+        day_count = self._bump(day_window_key(self._clock()))
+        return (rate_count, day_count)
+
+    def bump_budget(self) -> tuple[int, int]:
+        """Credit one arrival to the windows WITHOUT an in-flight slot.
+
+        The mirror (inbound) leg has no reply-correlated release point —
+        its budget is a pure credit-per-arrival counter (the parallel axis
+        is enforced on the outbound claim loop, where the slot is released).
+        """
+        with self._lock:
+            return self._bump_budget_locked()
+
+    def claim(self) -> bool:
+        """Reserve one credit (``claim_reasoned()[0]``)."""
+        return self.claim_reasoned()[0]
 
     def release(self) -> int:
-        """Release one in-flight slot (a forward completed or was abandoned).
+        """Release one in-flight slot (a forward completed or was aborted).
 
         Decrements the in-flight counter, never below 0. Returns the new
-        in-flight count. Does **not** refund the daily counter — a forwarded
-        task still counts toward the day's budget even if it failed fast.
-
-        Safe to call when no slot is held (clamped at 0).
+        in-flight count. Does **not** refund the budget — a forwarded task
+        still counts toward the day's budget even if it failed fast.
         """
         with self._lock:
             if self._in_flight > 0:
                 self._in_flight -= 1
             log.debug(
-                "FAIRUSE_RELEASE capability=%s in_flight=%d",
-                self.capability, self._in_flight,
+                "FAIRUSE_RELEASE capability=%s cluster=%s in_flight=%d",
+                self.capability, self.cluster, self._in_flight,
             )
             return self._in_flight
 
     # ------------------------------------------------------------------ #
-    # Introspection (test-friendly, no lock needed for reads that tolerate
-    # a small race; tests use them after joining the relevant work)
+    # Introspection
     # ------------------------------------------------------------------ #
 
     @property
@@ -315,82 +419,334 @@ class FairUse:
         return self._in_flight
 
     @property
-    def daily_count(self) -> int:
-        with self._lock:
-            self._rollover_if_needed()
-            return self._today_count() if self._index is not None else self._daily_count
+    def grant_key(self) -> tuple[str, str]:
+        return (self.cluster, self.capability)
 
     @property
-    def daily_key(self) -> str:
-        return self._daily_key
+    def limits_sig(self) -> tuple[int, int, int]:
+        """The effective limit axes (the grant-drift comparison key)."""
+        return (self.max_rate_per_min, self.max_daily, self.max_parallel)
 
 
-class FairUseRegistry:
-    """A small registry of ``FairUse`` policies keyed by capability.
+def _effective_limits_sig(limits: dict[str, Any] | None) -> tuple[int, int, int]:
+    """Compare a limit dict against a policy's effective axes.
 
-    The daemon holds one of these and asks ``registry.for_cap(cap)`` before
-    forwarding. Capabilities without an explicit policy get a ``FairUse``
-    built from default limits (or a configured default) on first use — but
-    only if ``enforce=True``. With ``enforce=False`` (the default for the
-    daemon until the admin configures limits) the registry returns ``None``
-    so the daemon skips fair-use gating entirely.
+    Absent/None axes fall back to the registry defaults, exactly as a
+    policy would be **created** from the dict — so a dict without explicit
+    axes never spuriously rebuilds a policy.
+    """
+    limits = limits or {}
+    rate = limits.get("max_rate_per_min")
+    daily = limits.get("max_daily")
+    parallel = limits.get("max_parallel")
+    return (
+        DEFAULT_MAX_RATE_PER_MIN if rate is None else int(rate),
+        DEFAULT_MAX_DAILY if daily is None else int(daily),
+        DEFAULT_MAX_PARALLEL if parallel is None else int(parallel),
+    )
 
-    This keeps T-099 self-contained: the policy exists and is tested, and
-    the daemon wires it in only when configured.
+
+# --------------------------------------------------------------------------- #
+# The bounded hold queue with a Frist (DEC 2026-10-22/23)
+# --------------------------------------------------------------------------- #
+
+class LimitQueue:
+    """One bounded hold queue per grant key — capacity AND a Frist.
+
+    Overrun semantics (DECISIONS 2026-10-22/23): a rate/parallel-exhausted
+    hold waits here until the budget fits, but never beyond ``queue_seconds``
+    — expiry (and capacity overflow) is a structured, logged **reject**,
+    never a silent drop. Outbound (consuming side): an entry tallies the
+    deferred claim demand; the stage itself stays with the relay. Inbound
+    (mirroring side): each held task is its own entry (entry_id = the
+    message id; the file stays in the inbox until the queue resolves).
     """
 
     def __init__(
         self,
-        policies: dict[str, FairUse] | None = None,
         *,
-        state_dir: Path | str | None = None,
-        default_max_parallel: int = DEFAULT_MAX_PARALLEL,
-        default_max_daily: int = DEFAULT_MAX_DAILY,
-        enforce: bool = False,
-        clock: "Any" = None,
-        index: "MetadataIndex | None" = None,
-        remote: str | None = None,
+        queue_seconds: float = DEFAULT_QUEUE_SECONDS,
+        queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
+        clock: Any = None,
     ) -> None:
-        self._policies: dict[str, FairUse] = dict(policies) if policies else {}
-        self.state_dir = state_dir
-        self.default_max_parallel = default_max_parallel
-        self.default_max_daily = default_max_daily
-        self.enforce = enforce
-        self._clock = clock
-        # T-103: index + remote scope passed to lazily-created policies.
-        self._index = index
-        self._remote = remote
+        if queue_seconds <= 0:
+            raise ValueError("queue_seconds must be > 0")
+        if queue_capacity < 1:
+            raise ValueError("queue_capacity must be >= 1")
+        self.queue_seconds = float(queue_seconds)
+        self.queue_capacity = queue_capacity
+        self._clock = clock or _utcnow
+        self._entries: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._lock = threading.Lock()
 
-    def for_cap(self, capability: str) -> FairUse | None:
-        """Return the policy for ``capability``, or ``None`` if not enforced.
+    # -- helpers ------------------------------------------------------- #
 
-        When ``enforce`` is False, returns ``None`` so callers can skip
-        gating. When enforce is True and no explicit policy exists, a
-        default policy is created lazily.
+    @staticmethod
+    def format_key(key: tuple[str, str]) -> str:
+        return f"{key[0]}:{key[1]}"
+
+    def _deadline(self, now: datetime) -> str:
+        return (now + timedelta(seconds=self.queue_seconds)).isoformat()
+
+    # -- API ------------------------------------------------------------ #
+
+    def hold(
+        self,
+        key: tuple[str, str],
+        *,
+        entry_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> str:
+        """Hold a demand for ``key``; return ``held`` / ``open`` / ``overflow``.
+
+        ``held``  — a new entry with the Frist (``FAIRUSE_QUEUED`` logged);
+        ``open``  — a same-key entry already exists (dedupe; no double
+                    counting, the first Frist stays);
+        ``held`` for a repeated ``entry_id`` (an inbound task re-holding
+        keeps its one entry).
+        ``overflow`` — the key's queue is at capacity ('FAIRUSE_REJECTED
+        reason=queue-overflow', the bound of the DEC).
+        """
+        now = self._clock()
+        # pure demand (no entry_id) reuses an already-open entry's slot —
+        # a second tally must not double count or double arm the Frist
+        demand_only = entry_id is None
+        entry_id = entry_id or str(uuid.uuid4())
+        with self._lock:
+            entries = self._entries.setdefault(key, [])
+            for entry in entries:
+                if entry["entry_id"] == entry_id:
+                    # the same hold queued again (an inbound task retried
+                    # while still rate-limited) — one entry, one Frist
+                    return "held"
+            if demand_only and entries:
+                return "open"
+            if len(entries) >= self.queue_capacity:
+                log.info(
+                    "FAIRUSE_REJECTED capability=%s cluster=%s reason=queue-overflow "
+                    "queue_key=%s capacity=%d — the bounded queue rejected the "
+                    "hold (DEC 2026-10-22/23)",
+                    key[1], key[0], self.format_key(key), self.queue_capacity,
+                )
+                return "overflow"
+            entry = {
+                "entry_id": entry_id,
+                "detail": dict(detail or {}),
+                "created_at": now.isoformat(),
+                "deadline": self._deadline(now),
+            }
+            entries.append(entry)
+        log.info(
+            "FAIRUSE_QUEUED queue_key=%s entry=%s deadline=%s (frist_s=%d) "
+            "— held, not dropped",
+            self.format_key(key), entry_id, entry["deadline"],
+            int(self.queue_seconds),
+        )
+        return "held"
+
+    def expire(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Drop + return the entries past their Frist (logged, never silent)."""
+        now = now or self._clock()
+        expired: list[dict[str, Any]] = []
+        with self._lock:
+            for key, entries in list(self._entries.items()):
+                keep: list[dict[str, Any]] = []
+                for entry in entries:
+                    try:
+                        deadline = datetime.fromisoformat(entry["deadline"])
+                    except (TypeError, ValueError):
+                        deadline = now - timedelta(seconds=1)
+                    if deadline <= now:
+                        entry = dict(entry)
+                        entry["key"] = key
+                        expired.append(entry)
+                    else:
+                        keep.append(entry)
+                if keep:
+                    self._entries[key] = keep
+                else:
+                    self._entries.pop(key, None)
+        for entry in expired:
+            log.info(
+                "FAIRUSE_QUEUE_EXPIRED queue_key=%s entry=%s deadline=%s — "
+                "the Frist passed, the hold was rejected (structured, never "
+                "a silent drop)",
+                self.format_key(entry["key"]), entry["entry_id"],
+                entry["deadline"],
+            )
+        return expired
+
+    def resolve(self, key: tuple[str, str], entry_id: str | None = None) -> int:
+        """Pop one resolved entry (the budget finally fit); logs it."""
+        with self._lock:
+            entries = self._entries.get(key)
+            if not entries:
+                return 0
+            if entry_id is not None:
+                remaining = [e for e in entries if e["entry_id"] != entry_id]
+                popped = len(entries) - len(remaining)
+                if remaining:
+                    self._entries[key] = remaining
+                else:
+                    self._entries.pop(key, None)
+            else:
+                popped = 1
+                if len(entries) > 1:
+                    self._entries[key] = entries[:-1]
+                else:
+                    self._entries.pop(key, None)
+        if popped:
+            log.info(
+                "FAIRUSE_QUEUE_RESOLVED queue_key=%s — the budget fit again, "
+                "the hold released",
+                self.format_key(key),
+            )
+        return popped
+
+    def size(self, key: tuple[str, str]) -> int:
+        with self._lock:
+            return len(self._entries.get(key, ()))
+
+    def snapshot(self) -> dict[str, int]:
+        """Open entries per grant key (the status-file mirror)."""
+        with self._lock:
+            return {self.format_key(k): len(v) for k, v in self._entries.items()}
+
+
+# --------------------------------------------------------------------------- #
+# The registry — policies per grant key, grant-driven limits
+# --------------------------------------------------------------------------- #
+
+class FairUseRegistry:
+    """Per-(cluster, capability) fair-use policies.
+
+    Enforcement is ON by default (T-121): without a policy the daemon gets
+    default-limited gating; a grant's limits (T-116) are applied per
+    ``for_cap(cluster, capability, limits=...)``. When the mirrored limits
+    change (limit drift), the policy is rebuilt with the new axes — the
+    budget windows live in the store and are never reset by the rebuild.
+    """
+
+    def __init__(
+        self,
+        policies: dict[str | tuple[str, str], FairUse] | None = None,
+        *,
+        counters: Any = None,
+        default_max_parallel: int = DEFAULT_MAX_PARALLEL,
+        default_max_daily: int = DEFAULT_MAX_DAILY,
+        default_max_rate_per_min: int = DEFAULT_MAX_RATE_PER_MIN,
+        enforce: bool = True,
+        clock: Any = None,
+    ) -> None:
+        self._counters = counters
+        self.default_max_parallel = default_max_parallel
+        self.default_max_daily = default_max_daily
+        self.default_max_rate_per_min = default_max_rate_per_min
+        self.enforce = enforce
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._policies: dict[Any, FairUse] = {}
+        for key, policy in (policies or {}).items():
+            self._policies[key] = policy
+            if isinstance(key, str):
+                self._policies[("", key)] = policy
+
+    @staticmethod
+    def _limit_policy_kwargs(limits: dict[str, Any] | None) -> dict[str, int]:
+        """Constructor kwargs from a grant's limit dict (absent → default)."""
+        limits = limits or {}
+        return {
+            "max_rate_per_min": (
+                DEFAULT_MAX_RATE_PER_MIN if limits.get("max_rate_per_min") is None
+                else int(limits["max_rate_per_min"])
+            ),
+            "max_daily": (
+                DEFAULT_MAX_DAILY if limits.get("max_daily") is None
+                else int(limits["max_daily"])
+            ),
+            "max_parallel": (
+                DEFAULT_MAX_PARALLEL if limits.get("max_parallel") is None
+                else int(limits["max_parallel"])
+            ),
+        }
+
+    def _rebuild(
+        self, key: tuple[str, str], limits: dict[str, Any] | None
+    ) -> FairUse:
+        cluster, capability = key
+        kwargs = self._limit_policy_kwargs(limits)
+        policy = FairUse(
+            capability,
+            cluster=cluster,
+            clock=self._clock,
+            counters=self._counters,
+            **kwargs,
+        )
+        self._policies[key] = policy
+        return policy
+
+    def for_cap(
+        self,
+        cluster_or_cap: str,
+        capability: str | None = None,
+        *,
+        limits: dict[str, Any] | None = None,
+    ) -> FairUse | None:
+        """Policy for a grant key (or ``None`` when not enforced).
+
+        ``for_cap(cap)`` is the legacy one-arg form for local capabilities
+        (cluster ``""`` — the un-scoped key). ``limits`` applies the grant's
+        axes on creation; when they change (limit drift), the policy is
+        rebuilt against the durable counters (budget continuity).
         """
         if not self.enforce:
             return None
+        if capability is None:
+            cluster, capability = "", cluster_or_cap
+        else:
+            cluster = cluster_or_cap or ""
         with self._lock:
-            pol = self._policies.get(capability)
-            if pol is None:
-                pol = FairUse(
-                    capability,
-                    max_parallel=self.default_max_parallel,
-                    max_daily=self.default_max_daily,
-                    state_dir=self.state_dir,
-                    clock=self._clock,
-                    index=self._index,
-                    remote=self._remote,
+            key = (cluster, capability)
+            policy = self._policies.get(key)
+            if policy is None and cluster == "":
+                # legacy str-keyed policies (pre-T-116 registrations)
+                policy = self._policies.get(capability)
+            if policy is None:
+                policy = self._rebuild(key, limits)
+                if cluster == "":
+                    self._policies[capability] = policy
+                return policy
+            if (
+                limits is not None
+                and any(
+                    limits.get(axis) is not None for axis in _LIMIT_AXES
                 )
-                self._policies[capability] = pol
-            return pol
+                and _effective_limits_sig(limits) != policy.limits_sig
+            ):
+                rebuilt = self._rebuild(key, limits)
+                if cluster == "":
+                    self._policies[capability] = rebuilt
+                log.info(
+                    "GRANT_LIMITS_UPDATED cluster=%s capability=%s — the "
+                    "mirrored limit set changed to %r; the policy was "
+                    "rebuilt, the budget windows persist",
+                    cluster, capability, rebuilt.limits_sig,
+                )
+                return rebuilt
+            return policy
 
     def register(self, policy: FairUse) -> None:
         """Register/replace an explicit policy for its capability."""
         with self._lock:
-            self._policies[policy.capability] = policy
+            self._policies[(policy.cluster, policy.capability)] = policy
+            if not policy.cluster:
+                self._policies[policy.capability] = policy
 
     def known(self) -> list[str]:
         with self._lock:
-            return list(self._policies)
+            out = [
+                k if isinstance(k, str) else f"{k[0]}:{k[1]}"
+                for k in self._policies
+            ]
+            seen: set[str] = set()
+            return [k for k in out if not (k in seen or seen.add(k))]

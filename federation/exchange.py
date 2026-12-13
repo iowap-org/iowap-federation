@@ -75,6 +75,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from federation.index import MetadataIndex
+from federation.fairuse import parse_grant
 from federation.namespace import (  # noqa: F401 — the import path's namespacing surface (T-117)
     is_namespaced,
     namespaced,
@@ -273,6 +274,19 @@ class ExchangeManager:
                     "instance is invalidated (federation:%s:%s unusable until "
                     "the pinned form returns)",
                     cluster_id, capability, cluster_id, capability,
+                )
+            # T-116: a strict grant naming another cluster is LOUDLY
+            # un-granted here — the mirror stays verbatim (dashboards see
+            # the offer), but the claiming side will block the usage.
+            grant = parse_grant(entry, capability=capability)
+            if grant is not None and grant.strict and not grant.grants_to(
+                self.cluster_id
+            ):
+                log.warning(
+                    "GRANT_MISSING cluster=%s capability=%s target=%s — the "
+                    "offer is granted to %r, not to us; usage (claim/route) "
+                    "stays blocked (the catalog mirror itself stays verbatim)",
+                    cluster_id, capability, grant.target, grant.target,
                 )
 
 

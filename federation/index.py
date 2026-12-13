@@ -174,6 +174,22 @@ CREATE TABLE IF NOT EXISTS remote_subscriptions (
 );
 CREATE INDEX IF NOT EXISTS idx_remote_subscriptions_cluster
     ON remote_subscriptions(cluster_id);
+-- T-116/T-119/T-121: the fair-use credit budget per (cluster, capability)
+-- and window (``window_key`` = ``day:<YYYY-MM-DD>`` for the daily budget,
+-- ``rate:<YYYY-MM-DDTHH:MM>`` for the UTC-minute pacing window). One
+-- durable place instead of loose JSON files; the budget key is
+-- (cluster, capability) — a route/transport never enters it, so a
+-- transport change cannot open a second budget (Grant-Key contract).
+CREATE TABLE IF NOT EXISTS fairuse_counters (
+    cluster     TEXT NOT NULL,
+    capability  TEXT NOT NULL,
+    window_key  TEXT NOT NULL,
+    count       INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (cluster, capability, window_key)
+);
+CREATE INDEX IF NOT EXISTS idx_fairuse_counters_key
+    ON fairuse_counters(cluster, capability);
 """
 
 
@@ -700,6 +716,99 @@ class MetadataIndex:
             return int(row["n"]) if row else 0
 
     # ------------------------------------------------------------------ #
+    # fair-use counters (T-116/T-119/T-121 — the credit budget in state.db)
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _fairuse_kind(window_key: str) -> str | None:
+        """``"rate"`` / ``"day"`` / ``None`` for an unknown window key."""
+        if window_key.startswith("rate:"):
+            return "rate"
+        if window_key.startswith("day:"):
+            return "day"
+        return None
+
+    def fairuse_window_count(
+        self, cluster: str, capability: str, window_key: str
+    ) -> int:
+        """Read one fair-use window's budget count (no mutation)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT count FROM fairuse_counters "
+                "WHERE cluster = ? AND capability = ? AND window_key = ?",
+                (cluster, capability, window_key),
+            ).fetchone()
+            return int(row["count"]) if row else 0
+
+    def bump_fairuse_window(
+        self,
+        cluster: str,
+        capability: str,
+        window_key: str,
+        *,
+        amount: int = 1,
+    ) -> int:
+        """Credit one claim to a fair-use window; return the new count.
+
+        Atomic upsert (one ``INSERT ... ON CONFLICT`` per call). The write
+        also rolls the window: stale windows of the SAME kind for the same
+        (cluster, capability) key are pruned on every bump, so the counter
+        table stays bounded to the current window (+ the day's history) —
+        the same rolling semantics as the removed per-day JSON files.
+        """
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO fairuse_counters "
+                "(cluster, capability, window_key, count, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(cluster, capability, window_key) "
+                "DO UPDATE SET count = count + excluded.count, "
+                "updated_at = excluded.updated_at",
+                (cluster, capability, window_key, amount, _utcnow_iso()),
+            )
+            row = self._conn.execute(
+                "SELECT count FROM fairuse_counters "
+                "WHERE cluster = ? AND capability = ? AND window_key = ?",
+                (cluster, capability, window_key),
+            ).fetchone()
+            count = int(row["count"]) if row else 0
+            kind = self._fairuse_kind(window_key)
+            if kind is not None and amount > 0:
+                # rolling: windows of the same kind that ended before this
+                # one are history (ISO window keys compare lexicographically
+                # in chronological order)
+                self._conn.execute(
+                    "DELETE FROM fairuse_counters "
+                    "WHERE cluster = ? AND capability = ? "
+                    "AND window_key LIKE ? AND window_key < ?",
+                    (cluster, capability, f"{kind}:%", window_key),
+                )
+            return count
+
+    def fairuse_rows(self, cluster: str, capability: str) -> list[dict[str, Any]]:
+        """Introspection: every window row of one budget key.
+
+        ``[{kind, window_key, count}]`` — used by tests and the dashboard.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT window_key, count FROM fairuse_counters "
+                "WHERE cluster = ? AND capability = ? "
+                "ORDER BY window_key",
+                (cluster, capability),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            out.append(
+                {
+                    "kind": self._fairuse_kind(str(row["window_key"])) or "other",
+                    "window_key": str(row["window_key"]),
+                    "count": int(row["count"]),
+                }
+            )
+        return out
+
+    # ------------------------------------------------------------------ #
     # pairing gate (T-113) — one row per Hello (Transport × Partner)
     # ------------------------------------------------------------------ #
 
@@ -1151,19 +1260,22 @@ class MetadataIndex:
         """The import view of the remote catalog (T-117).
 
         Every mirrored offer (``remote_offers``) joined with its pin:
-        ``{"cluster_id", "capability", "name", "schema_hash", "state"}`` —
-        the namespaced ``name`` is the DEC form
-        ``federation:<cluster_id>:<capability>``. Rows whose mirror predates
-        the feature (no pin at all) resolve to an empty fingerprint and the
-        ``pinned`` state (status-quo-ante: claimable, form unknown). The
-        full table is returned — CALLERS decide by ``state`` what is usable
-        (drifted instances stay visible for the dashboard, unused for
-        claims).
+        ``{"cluster_id", "capability", "name", "schema_hash", "state",
+        "offer"}`` — the namespaced ``name`` is the DEC form
+        ``federation:<cluster_id>:<capability>``, ``offer`` is the mirrored
+        entry verbatim (the grant fields T-116 read; ``None`` when the
+        mirror predates the feature). Rows whose mirror predates the pin
+        resolve to an empty fingerprint and the ``pinned`` state
+        (status-quo-ante: claimable, form unknown). The full table is
+        returned — CALLERS decide by ``state`` (and by the grant fields)
+        what is usable (drifted instances stay visible for the dashboard,
+        unused for claims).
         """
         with self._lock:
             rows = self._conn.execute(
                 "SELECT o.cluster_id AS cluster_id, o.capability AS capability,"
-                " p.schema_hash AS schema_hash, p.state AS state"
+                " p.schema_hash AS schema_hash, p.state AS state,"
+                " o.offer AS offer_blob"
                 " FROM remote_offers o"
                 " LEFT JOIN capability_pins p"
                 "   ON o.cluster_id = p.cluster_id"
@@ -1172,12 +1284,18 @@ class MetadataIndex:
             ).fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
+            blob = row["offer_blob"]
+            try:
+                offer = json.loads(blob) if blob else None
+            except (json.JSONDecodeError, TypeError):
+                offer = None
             out.append(
                 {
                     "cluster_id": row["cluster_id"],
                     "capability": row["capability"],
                     "name": namespaced(row["cluster_id"], row["capability"]),
                     "schema_hash": row["schema_hash"] or "",
+                    "offer": offer,
                     "state": (
                         row["state"]
                         if row["state"] in (self.PIN_PINNED, self.PIN_INVALID)
