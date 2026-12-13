@@ -33,11 +33,15 @@ def _plain_config() -> NodeConfig:
 
     Recipients stay empty so the fixture keeps exercising the legacy
     plaintext mode (the F8 fail-closed guard keys on non-empty peering).
+    A5 (Copilot-Runde 2): that legacy leg is now EXPLICIT — the plaintext
+    gate stays closed unless the operator opts in with the hatch, so the
+    fixture opts in on its own behalf.
     """
     return NodeConfig(
         node_name="fed-a",
         recipients=[],
         listener_token="fed_t_secret",
+        allow_plaintext_legacy=True,
     )
 
 
@@ -438,6 +442,8 @@ def test_f4_shed_grace_is_configurable(tmp_path):
     cfg = NodeConfig(
         node_name="fed-a", recipients=[], listener_token="fed_t_secret",
         inbox_shed_grace_seconds=60.0,
+        # A5: the legacy plaintext leg, explicitly opted in.
+        allow_plaintext_legacy=True,
     )
     app = create_listener_app(cfg, inbox_dir=inbox, inbox_max_files=1)
     tc = TestClient(app)

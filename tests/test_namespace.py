@@ -520,7 +520,12 @@ class TestListenerSchemaPinGate:
         idx = MetadataIndex(isolated_fs / "federation" / "state.db")
         if pinned_hash is not None:
             idx.import_pin_check("fed-a", "image.mflux", pinned_hash)
-        config = NodeConfig(node_name="fed-b", listener_token="tok-b")
+        # A5 (Copilot-Runde 2): the schema-pin gate tests post plaintext
+        # task bodies to a crypto-less listener — the legacy plaintext leg
+        # is explicit now, so the fixture opts in on its own behalf.
+        config = NodeConfig(
+            node_name="fed-b", listener_token="tok-b", allow_plaintext_legacy=True
+        )
         return TestClient(create_listener_app(
             config,
             inbox_dir=isolated_fs / "federation" / "_self" / "inbox",
