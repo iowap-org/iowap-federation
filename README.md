@@ -9,10 +9,11 @@ message pattern with message-layer end-to-end encryption.
 > **Status:** V1 forward path implemented; sync return implemented; async
 > return leg open (canonical string — keep verbatim across repos; detail:
 > "Implementation status" below and in the umbrella board). Not yet wired
-> end-to-end: the **asynchronous result return leg** (results traveling as
-> their own message; `GET /fed/v1/results` is a 501 stub) and enforcement
-> of E2EE across all peers; dashboard-driven subscription management lives
-> on the server board (successor of T-098). See
+> end-to-end: enforcement of E2EE across all peers; dashboard-driven
+> subscription management lives on the server board (successor of T-098).
+> The **asynchronous result return leg** (results traveling as their own
+> message over the same sealed channel; the real `GET /fed/v1/results/{id}`
+> polling endpoint) is implemented since T-249. See
 > [docs/federation.md](docs/federation.md) → "Implementation status".
 
 ## What it does
@@ -133,7 +134,7 @@ The full design document lives in **[docs/federation.md](docs/federation.md)**.
 
 | Phase | Scope | Tasks | Status |
 |-------|-------|-------|--------|
-| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, E2EE envelope v2 (T-111: PyNaCl secretstream hybrid, sealed at the Outbox write point, dual-read of legacy v1, plaintext fallback closed), sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped), namespacing + schema-hash pinning (T-117), grants + bilateral fair-use (T-116/T-119/T-120/T-121: budget in state.db per (cluster, capability, window), transport-change-proof, queue with Frist on drift) done; async leg open |
+| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, E2EE envelope v2 (T-111: PyNaCl secretstream hybrid, sealed at the Outbox write point, dual-read of legacy v1, plaintext fallback closed), sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped), namespacing + schema-hash pinning (T-117), grants + bilateral fair-use (T-116/T-119/T-120/T-121: budget in state.db per (cluster, capability, window), transport-change-proof, queue with Frist on drift), async return leg (T-249: results as their own message, orphan results persisted in state.db, `GET /fed/v1/results/{id}` real) done |
 | 23 | P2P discovery | T-106 | later |
 | 24 | Channel model / gateway | T-107 | later |
 
