@@ -68,12 +68,38 @@ def verdict(pr: int) -> str:
         print(f"Copilot review {latest['id']} — body head:\n{latest['body'][:500]}")
         return "GREEN"
     comments = _issue_comments(pr)
-    passed = [c for c in comments if "Gate" in c["body"][:200] and "PASS" in c["body"][:200]]
-    if passed:
-        latest = passed[-1]
-        print(f"gate verdict: comment {latest['id']}\n{latest['body'][:500]}")
-        return "GREEN"
+    # Gate-2 of the Copilot round-2 review: verdicts bind to the reviewed
+    # head — a stale Gate PASS from an older commit must not keep opening
+    # the merge button. A passing comment carries the checked head sha as
+    # its LAST line (the orchestrator posts it that way); the gate matches
+    # against the PR's current head (prefix-compare, GITHUB_SHA on
+    # pull_request = the merge sha — accept it, else fall back to the PR
+    # head sha).
+    heads = _pr_heads(pr)
+    passed = [
+        c
+        for c in comments
+        if "Gate" in c["body"][:200] and "PASS" in c["body"][:200]
+    ]
+    for c in reversed(passed):
+        for line in reversed(c["body"].strip().splitlines()[-3:]):
+            sha = line.strip().lstrip("`").rstrip("`").strip()
+            if len(sha) >= 7 and all(ch in "0123456789abcdef" for ch in sha.lower()):
+                if any(h.startswith(sha.lower()) for h in heads):
+                    print(f"gate verdict: comment {c['id']} binds to head {sha[:8]}")
+                    return "GREEN"
+                break  # bound to an older head — keep looking
     return ""
+
+
+def _pr_heads(pr: int) -> list[str]:
+    """The PR's head sha — gate verdicts bind to exactly that commit."""
+    data = _get(f"{API}/repos/{REPO}/pulls/{pr}")
+    if isinstance(data, dict):
+        sha = str(data.get("head", {}).get("sha") or "")
+        if sha:
+            return [sha]
+    return []
 
 
 def main() -> int:
