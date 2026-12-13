@@ -1168,19 +1168,44 @@ class FederationDaemon:
             return cluster, raw, grant, False
         return cluster, raw, grant, True
 
-    def _local_grant(self, capability: str) -> Grant | None:
-        """Our own offer entry's grant for ``capability`` (the mirror side).
+    def _mirror_capability(self, capability: str) -> str:
+        """The raw mirror name of an inbound capability (T-117).
 
-        The limits + target cluster are fields of the capability
-        description we expose — the inbound enforcement reads exactly
-        what the exchange carried out.
+        The namespace is the importer's view: an inbound task that names
+        OUR instance in its namespaced form
+        (``federation:<our-node>:<cap>``) resolves to the raw name the
+        offer carries; a foreign instance's namespace stays verbatim (it
+        is not our capability and the expose gate rejects it).
+        """
+        ns = split_namespaced(capability)
+        if ns is None:
+            return capability
+        prefix_cluster, raw = ns
+        if prefix_cluster == self.fed_config.node_name:
+            return raw
+        return capability
+
+    def _local_offer_entry(
+        self, capability: str
+    ) -> tuple[dict[str, Any] | None, Grant | None]:
+        """Our own offer entry (+ its parsed grant) for ``capability``.
+
+        The mirror-side lookup of exactly what the exchange carried out: the
+        capability description in our own ``federation.offer`` (T-118
+        manifest shape, the per-entry ``fed`` flag is the Expose decision,
+        DEC 2026-12-12). ``capability`` is the raw (already mirror-resolved)
+        name — the caller resolves a namespaced inbound name via
+        :meth:`_mirror_capability` first.
+
+        Returns ``(None, None)`` when the capability has no offer entry.
         """
         for entry in self.fed_config.offer:
-            name = MetadataIndex._offer_capability(entry)
-            if name != capability:
+            if not isinstance(entry, dict):
                 continue
-            return parse_grant(entry, capability=capability)
-        return None
+            if MetadataIndex._offer_capability(entry) != capability:
+                continue
+            return entry, parse_grant(entry, capability=capability)
+        return None, None
 
     def _inbound_fairuse_gate(
         self,
@@ -1206,7 +1231,29 @@ class FederationDaemon:
         if self.fairuse is None:
             return None
         sender = resolved_scope or drain_scope or ""
-        grant = self._local_grant(capability)
+        mirror_cap = self._mirror_capability(capability)
+        offer_entry, grant = self._local_offer_entry(mirror_cap)
+        # B1 (Copilot #5): the Expose ∩ Grant gate. A capability that is
+        # not fed-exposed in our own ``federation.offer`` is private — the
+        # default-budget fallback must never make it reachable. The entry's
+        # ``fed: true`` flag IS the exposure decision (T-116, DEC 2026-12-12:
+        # "offer[].fed: true"): absent/falsy = local-only, rejected here
+        # before any policy is created or budget ticked.
+        message_id = str(envelope.get("message_id") or "")
+        if offer_entry is None or not offer_entry.get("fed"):
+            log.info(
+                "FAIRUSE_REJECTED capability=%s sender=%s reason=not-offered "
+                "— the capability has no ``fed: true`` offer entry; the "
+                "task is rejected (private/local-only)",
+                capability, sender or "-",
+            )
+            emit_event(
+                "MESSAGE_REJECTED",
+                message_id=message_id,
+                reason="not-offered",
+            )
+            self._discard_inbox_file(path)
+            return "skipped"
         if sender and grant is not None and grant.strict and not grant.grants_to(sender):
             log.warning(
                 "FAIRUSE_GRANT_VIOLATION capability=%s sender=%s target=%s — "
@@ -1216,7 +1263,7 @@ class FederationDaemon:
             self._discard_inbox_file(path)
             return "skipped"
         policy = self.fairuse.for_cap(
-            sender, capability,
+            sender, mirror_cap,
             limits=(grant.limits_dict() if grant is not None else None),
         )
         if policy is None:
@@ -1236,8 +1283,7 @@ class FederationDaemon:
         if block is None:
             policy.bump_budget()
             return None
-        message_id = str(envelope.get("message_id") or "")
-        key = (sender, capability)
+        key = (sender, mirror_cap)
         if block == "daily":
             # hard budget → reject (the DEC: no queue for the day's end)
             log.info(
@@ -1561,6 +1607,10 @@ class FederationDaemon:
             )
             if gate_action is not None:
                 return gate_action
+            # B1/T-117: the local task runs under the offering side's raw
+            # name — a namespaced inbound name resolved to its verbatim
+            # capability before the gate.
+            mirror_cap = self._mirror_capability(capability)
             try:
                 submit_payload = dict(payload)
                 # Carry the origin correlation through the local relay so
@@ -1570,7 +1620,7 @@ class FederationDaemon:
                         "remote_task_id", envelope["remote_task_id"]
                     )
                 submit_payload.setdefault("remote", self.fed_config.node_name)
-                self.client.submit_simple_task(
+                submitted = self.client.submit_simple_task(
                     capability,
                     submit_payload,
                     name=f"federated:{message_id}",
@@ -1578,6 +1628,14 @@ class FederationDaemon:
                     or None,
                 )
                 self.tasks_submitted += 1
+                # C1 (Copilot-Runde 2): the return leg's submit correlation —
+                # the local task id ↔ (origin, origin's stage id) record the
+                # completion poll needs. Durably (T-110 correlation table,
+                # result-return kind); without it a completed executor task
+                # would never produce a result message for the origin.
+                self._record_result_return(
+                    message_id, envelope, capability, resolved_scope, submitted
+                )
                 log.info(
                     "MESSAGE_DECRYPTED→SUBMITTED message_id=%s capability=%s",
                     message_id, capability,

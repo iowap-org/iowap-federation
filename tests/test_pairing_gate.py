@@ -396,7 +396,7 @@ class _Node:
     """One FedNode under test: its own pairing store + config + daemon."""
 
     def __init__(self, tmp: Path, name: str, remote: str, remote_route: str,
-                 listener_token: str) -> None:
+                 listener_token: str, offer: list | None = None) -> None:
         self.name = name
         self.remote = remote
         self.index = MetadataIndex(tmp / f"{name}" / "pairing-state.db")
@@ -415,6 +415,7 @@ class _Node:
                 Recipient(id=remote, age_recipient="", routes=(remote_route,))
             ],
             listener_token=listener_token,
+            offer=offer or [],
         )
         self.daemon = FederationDaemon(
             self.client,
@@ -447,7 +448,8 @@ def test_two_nodes_handshake_through_the_pairing_gate_and_exchange_encrypted(
     a = _Node(isolated_fs, "fed-a", "fed-b", "http~https://fed-b:8791",
               "tok-b")
     b = _Node(isolated_fs, "fed-b", "fed-a", "http~https://fed-a:8791",
-              "tok-a")
+              "tok-a",
+              offer=[{"name": "image.gen", "fed": True}])  # B1: exposure
 
     def deliver(envelope: dict, to: _Node, name: str) -> str:
         path = write_inbox_file(isolated_fs / to.name, name, envelope)
@@ -586,8 +588,10 @@ def test_mixed_mesh_upgrade_v1_config_gate_then_v2_only(
 
     # --- the node doubles: identity pair + sign pair per node --------- #
     class _SignedNode(_Node):
-        def __init__(self, tmp, name, remote, remote_route, listener_token):
-            super().__init__(tmp, name, remote, remote_route, listener_token)
+        def __init__(self, tmp, name, remote, remote_route, listener_token,
+                     offer=None):
+            super().__init__(tmp, name, remote, remote_route, listener_token,
+                             offer=offer)
             _pk, seed = generate_signing_keypair()
             self.sign_seed = seed
             self.sign_pk = bytes(_pk)
@@ -611,7 +615,8 @@ def test_mixed_mesh_upgrade_v1_config_gate_then_v2_only(
     a = _SignedNode(isolated_fs, "fed-a", "fed-b",
                     "http~https://fed-b:8791", "tok-b")
     b = _SignedNode(isolated_fs, "fed-b", "fed-a",
-                    "http~https://fed-a:8791", "tok-a")
+                    "http~https://fed-a:8791", "tok-a",
+                    offer=[{"name": "image.gen", "fed": True}])  # B1: exposure
 
     def deliver(envelope: dict, to: _Node, name: str) -> str:
         path = write_inbox_file(isolated_fs / to.name, name, envelope)
