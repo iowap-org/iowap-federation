@@ -155,6 +155,10 @@ class NodeConfig:
     # envelopes are rejected instead of dual-read (the transition is over).
     # Default False: the dual-read transition (accept v:1 with a warning).
     envelope_v2_only: bool = False
+    # F2 (security review 2026-12-13): the freshness window an accepted
+    # envelope must fit — ``created_at`` older than this is stale (409).
+    # Default 48 h; ``federation.max_message_age_seconds`` in node.yaml.
+    max_message_age_seconds: float = 48 * 3600.0
     # T-116/T-121: the fair-use gate (enforcement + queue bounds).
     fairuse: FairUseConfig = field(default_factory=FairUseConfig)
 
@@ -286,6 +290,10 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         legacy_peer_tokens=legacy_tokens,
         # T-111: v2-only enforcement (rejects v:1 envelopes on receive).
         envelope_v2_only=bool(fed_section.get("envelope_v2_only") or False),
+        # F2: the freshness window (seconds; must be > 0).
+        max_message_age_seconds=float(
+            fed_section.get("max_message_age_seconds", 48 * 3600)
+        ),
         fairuse=fairuse,
     )
 

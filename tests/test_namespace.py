@@ -499,12 +499,14 @@ class TestNamespacedClaimRouting:
 class TestListenerSchemaPinGate:
     @staticmethod
     def _task_envelope(message_id: str, schema_hash: str | None) -> dict[str, Any]:
+        from datetime import UTC, datetime
+
         task: dict[str, Any] = {
             "message_id": message_id,
             "type": "task",
             "direction": "forward",
             "capability": "image.mflux",
-            "created_at": "2026-12-13T00:00:00",
+            "created_at": datetime.now(UTC).isoformat(),
             "payload": {"prompt": "hi"},
             "_origin": {"peer": "fed-a"},
         }

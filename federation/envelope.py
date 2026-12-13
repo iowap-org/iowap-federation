@@ -472,13 +472,26 @@ def build_plaintext_envelope(
     return env
 
 
-def parse_created_at(created_at: str) -> datetime:
-    """Parse an RFC3339 timestamp from an envelope (UTC)."""
-    # Allow either 'Z' suffix or explicit +00:00.
+def parse_created_at(created_at: Any) -> datetime | None:
+    """Parse an RFC3339 envelope timestamp to an aware ``datetime``.
+
+    ``None``/empty/unparseable/naive-fallback errors → ``None`` — the
+    receiver decides freshness policy on top (the listener rejects a v2
+    envelope whose ``created_at`` is absent or unparseable, F2). ``Z`` and
+    explicit ±HH:MM offsets are both accepted (``fromisoformat`` fallback);
+    a naive value is interpreted as UTC.
+    """
+    if not isinstance(created_at, str) or not created_at:
+        return None
     s = created_at
+    # Python <3.11's fromisoformat does not take a bare 'Z'; 3.11+ does —
+    # normalise either way so behaviour is identical across interpreters.
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
-    dt = datetime.fromisoformat(s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt

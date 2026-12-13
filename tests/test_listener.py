@@ -7,6 +7,7 @@ from a synthetic ``NodeConfig`` with a tmp_path inbox dir. No network.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -602,7 +603,7 @@ def test_inbox_closes_the_plaintext_fallback_when_crypto_configured(tmp_path):
         json={
             "message_id": "plain-1", "type": "task",
             "direction": "forward", "capability": "image.gen",
-            "created_at": "2026-12-13T00:00:00+00:00",
+            "created_at": datetime.now(UTC).isoformat(),
             "payload": {"prompt": "unencrypted"},
         },
         headers=auth_headers(),
@@ -626,7 +627,7 @@ def test_inbox_still_accepts_the_plaintext_handshake_bootstrap(tmp_path):
     c = TestClient(app)
     hello = {
         "message_id": "hello-1", "type": "handshake", "direction": "handshake",
-        "capability": "", "created_at": "2026-12-13T00:00:00",
+        "capability": "", "created_at": datetime.now(UTC).isoformat(),
         "payload": {
             "cluster_id": "fed-b",
             "fingerprint": "0123456789abcdef",
@@ -650,7 +651,7 @@ def test_inbox_without_crypto_keeps_the_legacy_plaintext_mode(tmp_path):
         json={
             "message_id": "plain-2", "type": "task",
             "direction": "forward", "capability": "image.gen",
-            "created_at": "2026-12-13T00:00:00+00:00",
+            "created_at": datetime.now(UTC).isoformat(),
             "payload": {"prompt": "hi"},
         },
         headers=auth_headers(),

@@ -512,6 +512,10 @@ class ReplayCache:
         self._seen[message_id] = now
         return True
 
+    def release(self, message_id: str) -> bool:
+        """Forget one seen id (rolls back a check_and_add). ``True`` if freed."""
+        return self._seen.pop(message_id, None) is not None
+
     def prune(self) -> int:
         """Drop entries older than ``ttl``. Returns the number pruned."""
         if not self._seen:

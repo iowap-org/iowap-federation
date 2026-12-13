@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,11 +57,16 @@ from federation.ack import (
 )
 from federation.config import NodeConfig, load_node_config
 from federation.crypto import Crypto, CryptoError, SizeGuard, V2Crypto
-from federation.envelope import _is_v2_envelope
+from federation.envelope import (
+    ENVELOPE_VERSION_V2,
+    _is_v2_envelope,
+    parse_created_at,
+)
 from federation.envelope import open as envelope_open
 from federation.index import MetadataIndex
 from federation.lifecycle import (
     MessageState,
+    PersistentReplayGuard,
     ReplayGuard,
     atomic_write_bytes,
     emit_event,
@@ -225,12 +231,13 @@ def create_listener_app(
     inbox_dir: Path | None = None,
     crypto: Crypto | V2Crypto | None = None,
     size_guard: SizeGuard | None = None,
-    replay_guard: ReplayGuard | None = None,
+    replay_guard: ReplayGuard | PersistentReplayGuard | None = None,
     receiver_ack: ReceiverAck | None = None,
     index: MetadataIndex | None = None,
     inbox_max_files: int | None = None,
     envelope_v2_only: bool | None = None,
     result_store: MetadataIndex | None = None,
+    db_path: Path | str | None = None,
 ) -> FastAPI:
     """Build the FedNode listener FastAPI app.
 
@@ -267,14 +274,24 @@ def create_listener_app(
       the cheap pre-decryption DoS checks. Defaults to a fresh guard
       (NO default size ceiling — M7).
 
-    Lifecycle (T-102):
+    Lifecycle (T-102 + F2):
     * ``replay_guard`` — optional :class:`federation.lifecycle.ReplayGuard`.
       Defaults to a fresh guard (1 h TTL). A duplicate ``message_id`` is
       rejected with ``409`` and an inline ``rejected`` ACK before the
-      inbox write.
+      inbox write. When no explicit guard is passed, the app builds a
+      :class:`federation.lifecycle.PersistentReplayGuard` (30 d TTL) over
+      the durable database — the ``db_path`` param, falling back to the
+      wired ``index``'s ``db_path`` — so dedupe survives a restart; with
+      neither available the in-memory guard stays.
     * ``receiver_ack`` — optional :class:`federation.ack.ReceiverAck`
       ledger. Defaults to a fresh one. ``POST /fed/v1/ack`` records the
       sender's confirmation here.
+
+    Freshness (F2): incoming envelopes carry ``created_at``; a v2 envelope
+    without a parseable stamp is stale (409), and anything with a
+    parseable stamp older than ``max_message_age_seconds`` (config,
+    default 48 h) or more than 300 s in the future is rejected the same
+    way (state key ``max_message_age_s``).
     """
     app = FastAPI(title="IOWAP FedNode", version="0.1.0")
 
@@ -285,7 +302,24 @@ def create_listener_app(
     inbox_dir.mkdir(parents=True, exist_ok=True)
 
     guard = size_guard or SizeGuard()
-    replay = replay_guard or ReplayGuard()
+    # F2: the durable replay guard when a node-level state.db is available
+    # (explicit ``db_path`` param, else the wired index's db path) — the
+    # in-memory guard forgets every seen id on a listener restart, an
+    # at-least-once re-send after a crash would be accepted twice.
+    if replay_guard is not None:
+        replay = replay_guard
+    else:
+        replay_db: Any = db_path
+        if replay_db is None and index is not None:
+            replay_db = getattr(index, "db_path", None)
+        if (
+            replay_db is not None
+            and str(replay_db) != ":memory:"
+            and (isinstance(replay_db, str) or isinstance(replay_db, Path))
+        ):
+            replay = PersistentReplayGuard(replay_db)  # type: ignore[arg-type]
+        else:
+            replay = ReplayGuard()
     ack_ledger = receiver_ack or ReceiverAck()
     # T-111: the v2-only cut-over flag (config default + explicit override).
     v2_only = (
@@ -303,6 +337,9 @@ def create_listener_app(
         "envelope_v2_only": v2_only,
         "size_guard": guard,
         "replay_guard": replay,
+        # F2: the freshness window (config federation.max_message_age_seconds,
+        # default 48 h) — the staleness check in ``post_inbox``.
+        "max_message_age_s": float(config.max_message_age_seconds),
         "receiver_ack": ack_ledger,
         # T-103 metadata index (optional). When wired, every accepted inbox
         # POST inserts a metadata row (receiver side) + is marked processed.
@@ -325,13 +362,17 @@ def create_listener_app(
                 detail="invalid or missing bearer token",
             )
 
-    def _extract_envelope(body: bytes) -> tuple[dict[str, Any], str]:
+    def _extract_envelope(
+        body: bytes,
+    ) -> tuple[dict[str, Any], str, dict[str, Any] | None]:
         """Parse + (optionally) decrypt the inbox body.
 
-        Returns ``(plaintext_envelope, message_id)``. Raises
-        ``HTTPException`` (400/409-equivalent for crypto failures) on a
-        malformed or tampered body. The cheap structural checks run
-        *before* decryption (DoS guard).
+        Returns ``(plaintext_envelope, message_id, header)`` where
+        ``header`` is the clear routing header of a ciphertext envelope
+        (``None`` for a plaintext body). Raises ``HTTPException``
+        (400/409-equivalent for crypto failures) on a malformed or
+        tampered body. The cheap structural checks run *before* decryption
+        (DoS guard).
 
         T-111 version dispatch by SHAPE (the wire carries its version in
         the clear — ``v``/``meta_sig``):
@@ -382,7 +423,7 @@ def create_listener_app(
                 ) from e
             _validate_message_id(str(header["message_id"]))
             emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
-            return inner, header["message_id"]
+            return inner, header["message_id"], header
         # Heuristic: a v1 ciphertext envelope carries ``ciphertext`` +
         # ``nonce``; a plaintext envelope carries ``type``/``payload``.
         if crypto_box is not None and "ciphertext" in raw and "nonce" in raw:
@@ -419,7 +460,7 @@ def create_listener_app(
             )
             _validate_message_id(str(header["message_id"]))
             emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
-            return inner, header["message_id"]
+            return inner, header["message_id"], header
         # Plaintext fallback (CLOSED — T-111, M4/N3): a plaintext body is
         # only tolerated when no crypto is configured at all (legacy
         # listeners) or when it is a handshake hello (the pairing
@@ -441,7 +482,7 @@ def create_listener_app(
                 detail="envelope.message_id is required",
             )
         _validate_message_id(message_id)
-        return raw, message_id
+        return raw, message_id, None
 
     # ------------------------------------------------------------------ #
     # POST /fed/v1/inbox
@@ -455,7 +496,51 @@ def create_listener_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="empty body",
             )
-        envelope, message_id = _extract_envelope(body)
+        envelope, message_id, header = _extract_envelope(body)
+
+        # F2 freshness: the envelope must be stamped with a plausible
+        # ``created_at``. A v2 envelope is MANDATED to carry a parseable one
+        # (absent/unparseable → stale); any message with a parseable stamp
+        # must fit the age window (default 48 h; config
+        # ``federation.max_message_age_seconds``) and no more than 300 s
+        # into the future. A stale/forged-stamp message is a replay tool
+        # (the receiver's dedupe TTL must not be outlived) — 409 + inline
+        # rejected ACK, never written to the inbox.
+        created_at_raw = (
+            header.get("created_at") if header else envelope.get("created_at")
+        )
+        created_dt = parse_created_at(created_at_raw)
+        now = datetime.now(UTC)
+        if header is not None and header.get("v") == ENVELOPE_VERSION_V2:
+            if created_dt is None:
+                log.warning(
+                    "MESSAGE_STALE message_id=%s — v2 envelope without a "
+                    "parseable created_at (required)",
+                    message_id,
+                )
+                emit_event(
+                    "MESSAGE_REJECTED", message_id=message_id, reason="stale"
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content=inbox_rejected(message_id, reason="stale"),
+                )
+        if created_dt is not None:
+            age_s = (now - created_dt).total_seconds()
+            future_s = (created_dt - now).total_seconds()
+            if age_s > float(state["max_message_age_s"]) or future_s > 300.0:
+                log.warning(
+                    "MESSAGE_STALE message_id=%s age_s=%.0f future_s=%.0f "
+                    "(window %.0fs)",
+                    message_id, age_s, future_s, float(state["max_message_age_s"]),
+                )
+                emit_event(
+                    "MESSAGE_REJECTED", message_id=message_id, reason="stale"
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content=inbox_rejected(message_id, reason="stale"),
+                )
 
         # T-117: the schema-pin gate — a task envelope whose ``schema_hash``
         # disagrees with the pinned form of the (sender cluster, capability)
@@ -642,4 +727,7 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
         config,
         inbox_dir=inbox,
         result_store=MetadataIndex(node_state_db_path()),
+        # F2: the durable replay guard lives in the same node-level
+        # state.db — dedupe survives a listener restart.
+        db_path=node_state_db_path(),
     )
