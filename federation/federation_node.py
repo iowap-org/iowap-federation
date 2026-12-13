@@ -2829,7 +2829,12 @@ class FederationDaemon:
                 )
                 continue
             self.fairuse.for_cap(
-                target, capability, limits=(exposure.get("limits") or {})
+                target, capability,
+                limits=(exposure.get("limits") or {}),
+                # B4 (Copilot #5): the echo is the CONFIRMED limit set —
+                # the grant key is marked, so the mirror gate cannot wipe
+                # it back to the node.yaml values on the next inbound task.
+                confirm=True,
             )
             applied += 1
         previous = self._fed_limits_hash

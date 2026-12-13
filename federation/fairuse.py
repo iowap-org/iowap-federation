@@ -661,6 +661,10 @@ class FairUseRegistry:
         self._clock = clock
         self._lock = threading.Lock()
         self._policies: dict[Any, FairUse] = {}
+        # B4 (Copilot #5): grant keys whose policy was set by the relay
+        # echo (``_apply_fed_limits``) — the confirmed limits win over the
+        # node.yaml grant values until the next explicit echo update.
+        self._confirmed: set[tuple[str, str]] = set()
         for key, policy in (policies or {}).items():
             self._policies[key] = policy
             if isinstance(key, str):
@@ -719,6 +723,7 @@ class FairUseRegistry:
         capability: str | None = None,
         *,
         limits: dict[str, Any] | None = None,
+        confirm: bool = False,
     ) -> FairUse | None:
         """Policy for a grant key (or ``None`` when not enforced).
 
@@ -726,6 +731,12 @@ class FairUseRegistry:
         (cluster ``""`` — the un-scoped key). ``limits`` applies the grant's
         axes on creation; when they change (limit drift), the policy is
         rebuilt against the durable counters (budget continuity).
+
+        B4 (Copilot #5): ``confirm=True`` marks the grant key
+        **relay-confirmed** (the heartbeat echo's limit set). For a
+        confirmed key the plain (non-confirm) callers — the inbound mirror
+        gate re-feeding the node.yaml grant values — do NOT rebuild: the
+        confirmed echo stays in force until the next explicit echo update.
         """
         if not self.enforce:
             return None
@@ -741,24 +752,33 @@ class FairUseRegistry:
                 policy = self._policies.get(capability)
             if policy is None:
                 policy = self._rebuild(key, limits)
+                if confirm:
+                    self._confirmed.add(key)
                 if cluster == "":
                     self._policies[capability] = policy
                 return policy
-            if (
-                limits is not None
+            rebuild_drift = confirm or (
+                key not in self._confirmed
+                and limits is not None
                 and any(
                     limits.get(axis) is not None for axis in _LIMIT_AXES
                 )
                 and _effective_limits_sig(limits) != policy.limits_sig
-            ):
+            )
+            if rebuild_drift:
                 rebuilt = self._rebuild(key, limits)
+                if confirm:
+                    self._confirmed.add(key)
                 if cluster == "":
                     self._policies[capability] = rebuilt
                 log.info(
-                    "GRANT_LIMITS_UPDATED cluster=%s capability=%s — the "
-                    "mirrored limit set changed to %r; the policy was "
-                    "rebuilt, the budget windows persist",
-                    cluster, capability, rebuilt.limits_sig,
+                    "GRANT_LIMITS_UPDATED cluster=%s capability=%s%s — the "
+                    "limit set %r is in force (%s); the policy was rebuilt, "
+                    "the budget windows persist",
+                    cluster, capability,
+                    " (relay-confirmed)" if confirm else "",
+                    rebuilt.limits_sig,
+                    "echo update" if confirm else "mirrored drift",
                 )
                 return rebuilt
             return policy

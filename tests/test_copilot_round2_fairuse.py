@@ -482,3 +482,87 @@ class TestB3RebuildCarriesReservations:
         assert rebuilt.max_daily == 5
         assert rebuilt.max_parallel == 2
         assert rebuilt is not policy
+
+
+# --------------------------------------------------------------------- #
+# B4 — relay-confirmed limits win over node.yaml on the inbound gate
+# --------------------------------------------------------------------- #
+
+
+class TestB4ConfirmedLimitsWin:
+    def test_confirmed_daily_cap_survives_inbound_gate(
+        self, isolated_fs: Path, caplog,
+    ) -> None:
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True,
+             "target_cluster": "fed-b", "max_daily": 5},
+        ])
+        # the relay confirmed a stricter daily budget for fed-b
+        node.daemon._apply_fed_limits({
+            "fed_limits": {
+                "set_hash": "sha256:" + "1a" * 32,
+                "exposures": [{
+                    "capability": "image.mflux",
+                    "fed_target_cluster": "fed-b",
+                    "limits": {"max_daily": 1},
+                }],
+            },
+        })
+        confirmed = node.fairuse.for_cap("fed-b", "image.mflux")
+        assert confirmed is not None
+        assert confirmed.max_daily == 1
+
+        first = write_inbox_file(
+            isolated_fs, "m-b4-1", mirror_task("m-b4-1", stage="st-1"))
+        assert node.daemon._process_inbox_file("_self", first) == "submitted"
+        with caplog.at_level(logging.INFO):
+            second = write_inbox_file(
+                isolated_fs, "m-b4-2", mirror_task("m-b4-2", stage="st-2"))
+            assert node.daemon._process_inbox_file("_self", second) == \
+                "skipped"
+        # the confirmed max_daily:1 held — NOT the node.yaml max_daily:5
+        rejected = [
+            r for r in caplog.records if "FAIRUSE_REJECTED" in r.getMessage()
+        ]
+        assert rejected and "reason=daily" in rejected[-1].getMessage()
+        assert node.fairuse.for_cap("fed-b", "image.mflux").max_daily == 1
+        assert node.client.submit_calls and len(node.client.submit_calls) == 1
+
+    def test_explicit_exposure_update_still_rebuilds_the_policy(
+        self, isolated_fs: Path,
+    ) -> None:
+        """The echo remains authoritative only until the next explicit
+        update: a NEW set_hash with other limits rebuilds the policy."""
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True,
+             "target_cluster": "fed-b", "max_daily": 50},
+        ])
+        node.daemon._apply_fed_limits({
+            "fed_limits": {
+                "set_hash": "sha256:" + "1a" * 32,
+                "exposures": [{
+                    "capability": "image.mflux",
+                    "fed_target_cluster": "fed-b",
+                    "limits": {"max_daily": 2},
+                }],
+            },
+        })
+        # inbound task with the node.yaml grant values must NOT rebuild
+        first = write_inbox_file(
+            isolated_fs, "m-b4-x1", mirror_task("m-b4-x1", stage="st-1"))
+        assert node.daemon._process_inbox_file("_self", first) == "submitted"
+        assert node.fairuse.for_cap("fed-b", "image.mflux").max_daily == 2
+        # the next echo tightens further — the explicit update wins
+        node.daemon._apply_fed_limits({
+            "fed_limits": {
+                "set_hash": "sha256:" + "2b" * 32,
+                "exposures": [{
+                    "capability": "image.mflux",
+                    "fed_target_cluster": "fed-b",
+                    "limits": {"max_daily": 2, "max_parallel": 1},
+                }],
+            },
+        })
+        policy = node.fairuse.for_cap("fed-b", "image.mflux")
+        assert policy.max_daily == 2
+        assert policy.max_parallel == 1
