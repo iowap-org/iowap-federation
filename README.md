@@ -49,7 +49,11 @@ ordinary tasks into the remote relay. Results come back the same way — a
   plaintext envelopes — status see [docs/federation.md](docs/federation.md)
 - **At-least-once delivery** — idempotent processing (dedupe on `message_id`),
   exponential backoff with full jitter
-- **Fair use** — per-capability `max_parallel` / `max_daily` enforcement
+- **Fair use + grants** — a credit budget per (cluster, capability, window)
+  in `state.db` (`max_parallel` / `max_daily` / `max_rate_per_min`, T-121);
+  grants ride as fields of the capability description (`target_cluster` +
+  the limit axes, T-116/T-120), enforced on BOTH fed nodes — over the
+  minute rate the demand queues with a Frist, the daily budget rejects
 - **SQLite metadata index** — `state.db` + hash-partitioned payload files
 - **One hop** — the node forwards directly to the target, no chain
 
@@ -109,7 +113,7 @@ federation/
 ├── lifecycle.py          # MessageState machine, ReplayGuard, RetryPolicy (T-102)
 ├── ack.py                # SenderAck / ReceiverAck ledgers (T-102)
 ├── index.py              # MetadataIndex (state.db) + archive/prune (T-103)
-├── fairuse.py            # FairUse: max_parallel / max_daily (T-099)
+├── fairuse.py            # FairUse: credit budget per (cluster, cap, window) + grants + Frist queue (T-099/T-116/T-119/T-121)
 ├── recipients.py         # recipients + routes in node.yaml (T-118)
 ├── routing.py            # routes: `<transport>~<recipient>` (T-109)
 ├── manifest.py           # transport manifest: presence = registered, max_task_bytes (T-109)
@@ -129,7 +133,7 @@ The full design document lives in **[docs/federation.md](docs/federation.md)**.
 
 | Phase | Scope | Tasks | Status |
 |-------|-------|-------|--------|
-| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, E2EE envelope v2 (T-111: PyNaCl secretstream hybrid, sealed at the Outbox write point, dual-read of legacy v1, plaintext fallback closed), sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped), namespacing + schema-hash pinning (T-117: imported caps `federation:<cluster>:<cap>`, per-instance drift invalidation, namespaced claims route to the cluster) done; grants, async leg open |
+| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, E2EE envelope v2 (T-111: PyNaCl secretstream hybrid, sealed at the Outbox write point, dual-read of legacy v1, plaintext fallback closed), sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped), namespacing + schema-hash pinning (T-117), grants + bilateral fair-use (T-116/T-119/T-120/T-121: budget in state.db per (cluster, capability, window), transport-change-proof, queue with Frist on drift) done; async leg open |
 | 23 | P2P discovery | T-106 | later |
 | 24 | Channel model / gateway | T-107 | later |
 
