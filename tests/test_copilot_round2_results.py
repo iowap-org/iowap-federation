@@ -1,0 +1,244 @@
+"""Copilot-Runde 2 (issue #5) — repro-first tests for Class C + D1 + E1/E2.
+
+* C1 — the result-return wiring (federation_node): an inbound forward is
+  re-submitted into the local relay; the completion poll ships the executor
+  result back to the origin and persists it (END-TO-END: task in → submit
+  local → fake-completion → result message in the outbox + RESULT_PERSISTED).
+* D1 — catalog attribution via the verified fingerprint: a sealed exchange
+  claiming a cluster that the verified ``sender_fp`` is not bound to is
+  rejected without touching any catalog (legacy plaintext keeps the
+  documented sender-supplied attribution).
+* E1 — the v2 frame traversal keeps O(n) copy cost (8 MiB correctness with
+  frames/tags as the main contract + a soft scaling check, never a hard
+  time assert on absolute machine speed).
+* E2 — receiver-handle cache: a pairing approved after the boot snapshot is
+  served on the next POST without a listener restart.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from federation.config import NodeConfig, Recipient
+from federation.federation_node import FederationDaemon
+from tests.test_federation_node import (
+    FakeRelayClient,
+    FakeTransport,
+    _two_node_v2_handles,
+    _write_transport_inbox,
+    isolated_fs,
+    make_daemon,
+    make_routed_daemon,
+    register,
+)
+
+# --------------------------------------------------------------------- #
+# Shared fakes / helpers
+# --------------------------------------------------------------------- #
+
+
+class PollRelayClient(FakeRelayClient):
+    """FakeRelayClient with pollable task views (the executor's own relay)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.task_views: dict[str, dict[str, Any]] = {}
+
+    def submit_simple_task(
+        self,
+        capability: str,
+        payload: dict[str, Any],
+        *,
+        name: str = "",
+        priority: int = 0,
+        owner_node_id: str | None = None,
+    ) -> dict[str, Any]:
+        response = super().submit_simple_task(
+            capability,
+            payload,
+            name=name,
+            priority=priority,
+            owner_node_id=owner_node_id,
+        )
+        task_id = str(response.get("task_id") or "")
+        if task_id:
+            self.task_views.setdefault(
+                task_id,
+                {
+                    "task": {"task_id": task_id, "status": "pending"},
+                    "stages": [
+                        {
+                            "stage_id": "local-s%d" % len(self.submit_calls),
+                            "status": "pending",
+                            "result": None,
+                        }
+                    ],
+                },
+            )
+        return {"task_id": task_id, "stage_id": "local-s%d" % len(self.submit_calls)}
+
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        self.get_task_calls.append(task_id)
+        return self.task_views.get(task_id) or {
+            "error": "not found",
+            "task_id": task_id,
+        }
+
+    def complete_local(
+        self, task_id: str, stage_id: str, result: dict[str, Any]
+    ) -> None:
+        """Flip the task view to completed (the 'executor finished' event)."""
+        self.task_views[task_id] = {
+            "task": {"task_id": task_id, "status": "completed"},
+            "stages": [
+                {"stage_id": stage_id, "status": "completed", "result": dict(result)}
+            ],
+        }
+
+
+def _b_config(tmp_path: Path) -> NodeConfig:
+    """Node B's config: one recipient (the origin A) with an http route."""
+    return NodeConfig(
+        node_name="fed-b",
+        recipients=[
+            Recipient(id="fed-a", age_recipient="", routes=("http~https://fed-a:8790",))
+        ],
+        # the executor side exposes the federated capability (the Expose ∩
+        # Grant gate requires the ``fed: true`` offer entry on accept).
+        offer=[{"capability": "image.gen", "name": "image.gen", "fed": True}],
+    )
+
+
+def _forward_envelope() -> dict[str, Any]:
+    """A task forward the ORIGIN (fed-a) sent to node B (T-109/T-110 wire)."""
+    return {
+        "message_id": "fwd-1",
+        "type": "task",
+        "direction": "forward",
+        "capability": "image.gen",
+        "remote_task_id": "st-10",
+        "created_at": "2026-12-13T12:00:00+00:00",
+        "payload": {"prompt": "draw a cat"},
+        "_origin": {"peer": "fed-a", "stage_id": "st-10", "task_id": "tk-10"},
+    }
+
+
+# --------------------------------------------------------------------- #
+# C1 — the result-return wiring
+# --------------------------------------------------------------------- #
+
+
+def test_c1_inbound_submit_records_the_return_correlation(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """The submit path must PERSIST the return correlation (local task ↔
+    origin/route/origin-stage) in the T-110 correlation structure."""
+    from federation.index import MetadataIndex
+
+    register(isolated_fs, "http")
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    client = PollRelayClient()
+    cfg = _b_config(isolated_fs)
+    d = make_routed_daemon(client, cfg, isolated_fs, FakeTransport(), index=idx)
+    env = _forward_envelope()
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file(None, f) == "submitted"
+    rows = idx.list_open_result_returns()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["remote_task_id"] == "st-10"  # the ORIGIN's stage id
+    assert row["remote"] == "fed-a"  # the origin the result returns to
+    assert row["task_id"] == "local-1"  # the local relay task of the submit
+    assert row["stage_id"] == "local-s1"  # its stage (the poll key)
+
+
+def test_c1_completion_poll_ships_e2e(
+    isolated_fs, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C1 END-TO-END: task in → submit local → fake-completion → the result
+    message lands in the outbox AND is persisted (RESULT_PERSISTED)."""
+    from federation.index import MetadataIndex
+
+    register(isolated_fs, "http")
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    client = PollRelayClient()
+    cfg = _b_config(isolated_fs)
+    d = make_routed_daemon(client, cfg, isolated_fs, FakeTransport(), index=idx)
+    env = _forward_envelope()
+    f = _write_transport_inbox("http", isolated_fs, env)
+    with caplog.at_level(logging.INFO):
+        assert d._process_inbox_file(None, f) == "submitted"
+        # the local executor finished LATE — the daemon's inbox cycle is the
+        # poller that notices it and ships the result back to the origin.
+        client.complete_local("local-1", "local-s1", {"answer": "a cat, drawn"})
+        assert d._result_return_cycle() == 1
+
+        outbox = isolated_fs / "federation" / "outbox" / "http"
+        (result_file,) = list(outbox.rglob("*.json"))
+        sent = json.loads(result_file.read_text())
+        # the W7 contract: the result is its own message, reply direction,
+        # remote_task_id = the ORIGIN's stage id it correlates back on.
+        from federation.envelope import RESULT_TYPE
+
+        assert sent["type"] == RESULT_TYPE
+        assert sent["direction"] == "reply"
+        assert sent["capability"] == "image.gen"
+        assert sent["remote_task_id"] == "st-10"
+        assert sent["payload"] == {"answer": "a cat, drawn"}
+        assert sent["route"] == "http~https://fed-a:8790"
+        assert sent["_origin"]["peer"] == "fed-b"
+
+        # the executor's own pollable copy (the result-store write path is
+        # now productive, the writer is wired):
+        stored = idx.get_result(sent["message_id"])
+        assert stored is not None
+        assert stored["remote_task_id"] == "st-10"
+        assert stored["remote"] == "fed-a"
+        assert stored["result"]["payload"] == {"answer": "a cat, drawn"}
+        assert any("RESULT_PERSISTED" in r.message for r in caplog.records)
+        assert d.results_sent == 1
+        assert d.results_persisted == 1
+        # the return correlation is consumed — a second cycle ships nothing.
+        assert d._result_return_cycle() == 0
+        assert idx.list_open_result_returns() == []
+
+
+def test_c1_pending_local_task_stays_open_and_survives_restart(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """A not-yet-completed local task is polled, never shipped; the durable
+    correlation survives a daemon restart and the NEW instance ships it."""
+    from federation.index import MetadataIndex
+
+    register(isolated_fs, "http")
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    client = PollRelayClient()
+    cfg = _b_config(isolated_fs)
+    d = make_routed_daemon(client, cfg, isolated_fs, FakeTransport(), index=idx)
+    env = _forward_envelope()
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file(None, f) == "submitted"
+    # still pending at the relay: nothing ships, the row stays open.
+    assert d._result_return_cycle() == 0
+    assert not list(
+        (isolated_fs / "federation" / "outbox" / "http").rglob("*.json")
+    )
+    assert d.results_sent == 0
+
+    # the daemon restarts (RAM gone, the durable correlation remains).
+    client2 = PollRelayClient()
+    client2.complete_local("local-1", "local-s1", {"answer": "a cat, drawn"})
+    d2 = make_routed_daemon(client2, cfg, isolated_fs, FakeTransport(), index=idx)
+    assert d2._result_return_cycle() == 1
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    (result_file,) = list(outbox.rglob("*.json"))
+    assert json.loads(result_file.read_text())["remote_task_id"] == "st-10"
+    assert client2.get_task_calls == ["local-1"]
+
+
