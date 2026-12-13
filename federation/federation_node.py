@@ -840,8 +840,9 @@ class FederationDaemon:
         )
         # The pollable copy FIRST: a route failure never loses the result.
         self._persist_shipped_result(envelope, row_remote)
+        written: str | None = None
         try:
-            self._write_result_file(recipient, route, envelope)
+            written = self._write_result_file(recipient, route, envelope)
         except TaskTooLargeForRoute as exc:
             # T-118 (D-08) symmetry: structurally undeliverable = terminal.
             # The result is not lost — the store copy keeps it (above).
@@ -854,6 +855,19 @@ class FederationDaemon:
                 "result write failed for route %s: %s — stays open "
                 "(retry next cycle, the store copy is kept)",
                 route, exc,
+            )
+            return False
+        # R3-3 (Copilot-Runde 3): consume ONLY on a real write. The write
+        # returns None when the route's transport (or its outbox) is
+        # missing — deleting the correlation there closed the retry for
+        # good and the delivery was lost. A deferred ship keeps the
+        # correlation open; the next cycle retries the write.
+        if not written:
+            log.warning(
+                "RESULT_RETURN_DEFERRED message_id=%s remote_task_id=%s "
+                "route=%s — nothing was written (transport/outbox missing); "
+                "the correlation stays open, the ship retries next cycle",
+                envelope.get("message_id"), row_remote_task_id, route,
             )
             return False
         shipped_message_id = envelope["message_id"]

@@ -1,5 +1,29 @@
+"""Copilot review round 3 (Issue #6, Welle 3-A): repro-first tests.
+
+Every test name carries its finding id. Findings triaged 2026-12-14:
+
+* R3-1 — the identity binding is ATTACHED-only. ``pairings_by_fingerprint``
+  filtered no state, so a pending row (an unapproved hello under a NEW
+  cluster name, carrying the sender's own keys) attributed envelopes to a
+  cluster the peer was never approved for. The gate: the exchange
+  attribution and the daemon's correlation binding run attached-only and
+  the pending row is rejected — no catalog write, no binding.
+* R3-2 — the inbox shed spares unprocessed ACKed files. The rotation shed
+  grace-old files before the drain had processed them (the replay guard
+  rejects the sender's re-transmissions — shed work is lost work). The
+  drain now writes a ``.processed`` sidecar when it consumes/decides a
+  file; the rotation sheds only marked (grace-old) candidates, and an
+  unprocessed backlog stays in the cap accounting (429, never a shed).
+* R3-3 — the result return consumes the correlation ONLY after a real
+  write. ``_write_result_file`` returns ``None`` when the route/transport
+  or its outbox is missing — the caller consumed the correlation anyway
+  and the delivery was lost. ``None`` now defers the ship: the
+  correlation stays open and the next cycle retries.
+"""
+
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -17,8 +41,12 @@ from tests.test_federation_node import (
     FakeTransport,
     _write_transport_inbox,
     make_routed_daemon,
+    register,
 )
+
 _FP = "aabbccdd"  # the verified sender fingerprint every row shares
+
+
 @pytest.fixture
 def isolated_fs(tmp_path, monkeypatch):
     """Redirect federation paths into tmp_path (tests never touch ~/.relay)."""
@@ -294,6 +322,13 @@ class PollClient(FakeRelayClient):
             )
         return {"task_id": task_id, "stage_id": "local-s1"}
 
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        self.get_task_calls.append(task_id)
+        return self.task_views.get(task_id) or {
+            "error": "not found",
+            "task_id": task_id,
+        }
+
     def complete_local(
         self, task_id: str, stage_id: str, result: dict[str, Any]
     ) -> None:
@@ -310,3 +345,42 @@ class PollClient(FakeRelayClient):
         }
 
 
+# --------------------------------------------------------------------- #
+# R3-3 — result return consumes only after a real write
+# --------------------------------------------------------------------- #
+
+
+def test_r3_3_result_return_without_a_write_keeps_the_correlation_open(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """No registered transport → ``_write_result_file`` returns None → the
+    correlation stays open across N cycles; with the route restored the
+    next cycle ships and consumes."""
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    register(isolated_fs, "http")
+    client = PollClient()
+    d = make_routed_daemon(
+        client, _b_config(isolated_fs), isolated_fs, FakeTransport(), index=idx
+    )
+    f = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-1", "st-10")
+    )
+    assert d._process_inbox_file(None, f) == "submitted"
+    assert len(idx.list_open_result_returns()) == 1
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    # the executor finished, but the delivery channel is gone for now
+    client.complete_local("local-1", "local-s1", {"answer": "a cat, drawn"})
+    d.registry.unregister("http")
+    for _ in range(3):
+        assert d._result_return_cycle() == 0
+    assert len(idx.list_open_result_returns()) == 1  # the promise stays open
+    assert not list(outbox.rglob("*.json"))
+    assert d.results_sent == 0
+
+    # the transport comes back → the next cycle ships for real
+    d.registry.reconcile()
+    assert d._result_return_cycle() == 1
+    (result_file,) = list(outbox.rglob("*.json"))
+    assert json.loads(result_file.read_text())["remote_task_id"] == "st-10"
+    assert idx.list_open_result_returns() == []
+    assert d.results_sent == 1
