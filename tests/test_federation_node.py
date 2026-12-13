@@ -2099,6 +2099,9 @@ def test_milestone_forwarded_task_result_travels_as_own_message_whenever_it_arri
                 routes=("http~https://fed-a:8790",),
             )
         ],
+        # B1 (Copilot #5): B executes the task — the fixture declares the
+        # exposure the mirror gate's positive path relies on.
+        offer=[{"name": "image.gen", "fed": True}],
     )
     d_b = FederationDaemon(
         client_b, {"heartbeat_interval": 30}, fed_config=cfg_b,

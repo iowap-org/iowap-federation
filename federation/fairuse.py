@@ -384,9 +384,9 @@ class FairUse:
     def bump_budget(self) -> tuple[int, int]:
         """Credit one arrival to the windows WITHOUT an in-flight slot.
 
-        The mirror (inbound) leg has no reply-correlated release point —
-        its budget is a pure credit-per-arrival counter (the parallel axis
-        is enforced on the outbound claim loop, where the slot is released).
+        A pure credit primitive (the outbound claim loop and tests use it;
+        since B2 the mirror leg Admits through ``claim_reasoned`` instead —
+        its parallel axis reserves a real in-flight slot).
         """
         with self._lock:
             return self._bump_budget_locked()

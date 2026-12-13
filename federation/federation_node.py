@@ -350,6 +350,11 @@ class FederationDaemon:
         # Stage → policy binding for the reply-side release (the claim
         # reserved the credit before the forward; the reply completes it).
         self._forward_policy_by_stage: dict[str, FairUse] = {}
+        # B2 (Copilot #5): the mirror leg's admitted tasks hold an
+        # in-flight slot each — keyed by the sender's remote_task_id (their
+        # stage correlation id, message-id fallback); released at the
+        # completion legs (``_release_inbound_slot``).
+        self._inbound_policy_by_stage: dict[str, FairUse] = {}
 
         iv = intervals or {}
         self.heartbeat_interval = iv.get("heartbeat", HEARTBEAT_INTERVAL)
@@ -650,6 +655,252 @@ class FederationDaemon:
                 log.debug("index mark_processed %s: %s", message_id, exc)
         return "persisted"
 
+    def _record_result_return(
+        self,
+        message_id: str,
+        envelope: dict[str, Any],
+        capability: str,
+        resolved_scope: str,
+        drain_scope: str | None,
+        submitted: dict[str, Any] | None,
+    ) -> bool:
+        """Record the result-return correlation of an inbound submit (C1).
+
+        The executor's return leg needs to know, when the local relay's task
+        completes, WHERE the result must travel: the origin peer (the scope
+        the forward arrived in) and the origin's stage id (the correlation
+        the origin recorded at forward time). The map exists since T-110 —
+        this stores the submit's counterpart in the SAME correlation table
+        with the result-return kind (no new schema), so it survives a daemon
+        restart the same way the forward correlations do.
+
+        Best-effort (the return leg must never break the submit): a submit
+        without a usable task id, an empty correlation id or an
+        unattributable origin keeps the task running — the result just
+        cannot be wired back (the warning names the gap).
+        """
+        if self.index is None:
+            return False
+        submitted = submitted if isinstance(submitted, dict) else {}
+        local_task_id = str(submitted.get("task_id") or "")
+        remote_task_id = str(envelope.get("remote_task_id") or "")
+        origin = resolved_scope or str(drain_scope or "")
+        if not local_task_id or not remote_task_id or not origin:
+            log.warning(
+                "RESULT_RETURN_UNWIRED message_id=%s — no submit task id, "
+                "correlation id or origin; the result of task %s cannot be "
+                "routed back",
+                message_id, local_task_id or "-",
+            )
+            return False
+        try:
+            return bool(
+                self.index.set_correlation(
+                    message_id,
+                    task_id=local_task_id,
+                    stage_id=str(submitted.get("stage_id") or local_task_id),
+                    remote_task_id=remote_task_id,
+                    remote=origin,
+                    kind=MetadataIndex.CORRELATION_KIND_RESULT_RETURN,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — the store must not kill the drain
+            log.error(
+                "RESULT_RETURN_RECORD_FAILED message_id=%s: %s", message_id, exc
+            )
+            return False
+
+    def _result_return_cycle(self) -> int:
+        """The executor's completion poll (C1, Copilot-Runde 2).
+
+        Runs in the inbox cycle (thread 4): for every OPEN result-return
+        correlation (never the forward rows), poll the local relay exactly
+        for the correlated local task. A completed task builds its result
+        message (the W7 contract), persists a pollable copy in the
+        node-level results store (``RESULT_PERSISTED``) and ships it back
+        to the origin over the same sealed channel the forward used
+        (:meth:`_write_result_file`). The shipped correlation is consumed;
+        a not-yet-completed or unroutable one stays open.
+
+        Returns the number of results shipped.
+        """
+        if self.index is None:
+            return 0
+        try:
+            rows = self.index.list_open_result_returns()
+        except Exception as exc:  # noqa: BLE001 — a store failure must not kill the drain
+            log.error("result return poll failed: %s", exc)
+            return 0
+        if not rows:
+            return 0
+        shipped = 0
+        for row in rows:
+            if self._ship_result_return(row):
+                shipped += 1
+        return shipped
+
+    def _ship_result_return(self, row: dict[str, Any]) -> bool:
+        """Ship ONE open result-return correlation; ``True`` when shipped.
+
+        Completion predicate: the correlated local task's correlated stage
+        (``stage_id`` from the submit response) reads ``completed`` at the
+        relay; the ship payload is that stage's result. A relay that does
+        not know the task (cleaned up before completion) stays open — the
+        information what happened is lost to us, not silently discarded.
+        """
+        row_remote = str(row.get("remote") or "")
+        row_remote_task_id = str(row.get("remote_task_id") or "")
+        row_task_id = str(row.get("task_id") or "")
+        row_stage_id = str(row.get("stage_id") or "")
+        row_message_id = str(row.get("message_id") or "")
+        try:
+            view = self.client.get_task(row_task_id)
+        except Exception as exc:  # noqa: BLE001 — the relay may be down; retry next cycle
+            log.warning(
+                "result return poll for task %s failed: %s — stays open",
+                row_task_id, exc,
+            )
+            return False
+        if not isinstance(view, dict) or view.get("error"):
+            return False
+        stages = view.get("stages") or [] if isinstance(view.get("stages"), list) else []
+        target = next(
+            (s for s in stages if str(s.get("stage_id") or "") == row_stage_id),
+            None,
+        )
+        status = str(
+            (target or {}).get("status")
+            or str((view.get("task") or {}).get("status") or "")
+        )
+        if status != "completed":
+            return False
+        result_payload = (target or {}).get("result") if target is not None else None
+        if not isinstance(result_payload, dict):
+            result_payload = {}
+        # The capability of the result message: the correlated inbound
+        # message's name (the origin's verbatim name); a pruned metadata
+        # row degrades to the empty name (the correlation id still routes).
+        capability = ""
+        if self.index is not None:
+            try:
+                inbound = self.index.get(row_message_id)
+                if inbound is not None:
+                    capability = str(inbound.get("capability") or "")
+            except Exception:  # noqa: BLE001 — a lookup failure must not block the ship
+                capability = ""
+        if not capability:
+            log.debug(
+                "result return for task %s ships with an empty capability "
+                "name (the inbound message's metadata row is gone)",
+                row_task_id,
+            )
+        try:
+            resolved = self._route_for_stage({"payload": {"remote": row_remote}})
+        except Exception:  # noqa: BLE001 — config errors must not kill the poll
+            resolved = None
+        if resolved is None:
+            log.warning(
+                "RESULT_RETURN_UNROUTABLE message_id=%s remote=%s — the "
+                "origin has no configured, registered route; the result "
+                "stays open (task %s completed)",
+                row_message_id, row_remote or "-", row_task_id,
+            )
+            return False
+        recipient, route = resolved
+        envelope = self._build_result_envelope(
+            capability=capability,
+            remote_task_id=row_remote_task_id,
+            payload=result_payload,
+            route=route,
+        )
+        # The pollable copy FIRST: a route failure never loses the result.
+        self._persist_shipped_result(envelope, row_remote)
+        try:
+            self._write_result_file(recipient, route, envelope)
+        except TaskTooLargeForRoute as exc:
+            # T-118 (D-08) symmetry: structurally undeliverable = terminal.
+            # The result is not lost — the store copy keeps it (above).
+            log.error(
+                "result too large for route %s — dropping as terminal " "(kept in the results store): %s",
+                route, exc,
+            )
+        except OSError as exc:
+            log.error(
+                "result write failed for route %s: %s — stays open "
+                "(retry next cycle, the store copy is kept)",
+                route, exc,
+            )
+            return False
+        shipped_message_id = envelope["message_id"]
+        if self.index is not None:
+            try:
+                self.index.delete_correlation(
+                    row_remote_task_id, remote=row_remote
+                )
+                self.index.mark_processed(shipped_message_id)
+            except Exception as exc:  # noqa: BLE001 — bookkeeping stays best-effort
+                log.debug("result return consumption %s: %s", shipped_message_id, exc)
+        log.info(
+            "RESULT_RETURNED message_id=%s remote_task_id=%s origin=%s "
+            "task=%s route=%s — the executor's result is on its way back",
+            shipped_message_id, row_remote_task_id, row_remote or "-",
+            row_task_id, route,
+        )
+        emit_event(
+            "MESSAGE_COMPLETED",
+            message_id=shipped_message_id,
+            recipient=recipient.id,
+            route=route,
+            capability=capability,
+            stage=row_remote_task_id,
+        )
+        return True
+
+    def _persist_shipped_result(
+        self, envelope: dict[str, Any], origin: str
+    ) -> None:
+        """The result-store write of the shipped result (C1).
+
+        ``_persist_unclaimed_result`` lands results the ORIGINATOR side can
+        not claim; this is the EXECUTOR's own mirror of the same W7 result
+        row: keyed by the result message's id (``remote_task_id`` = the
+        origin's stage id, ``remote`` = the origin), pollable via
+        ``GET /fed/v1/results/{id}`` — the writer the async return leg was
+        missing in production.
+        """
+        store = self._result_store
+        envelope_id = str(envelope.get("message_id") or "")
+        if store is None:
+            log.warning(
+                "RESULT_UNSTORED message_id=%s — no result store wired; "
+                "the shipped result is not mirrored locally",
+                envelope_id or "-",
+            )
+            return
+        try:
+            store.set_result(
+                envelope_id,
+                remote_task_id=str(envelope.get("remote_task_id") or ""),
+                remote=origin,
+                capability=str(envelope.get("capability") or ""),
+                envelope=envelope,
+            )
+        except Exception as exc:  # noqa: BLE001 — the store must not kill the ship
+            log.error(
+                "RESULT_PERSIST_FAILED message_id=%s: %s", envelope_id, exc
+            )
+            return
+        self.results_persisted += 1
+        log.info(
+            "RESULT_PERSISTED message_id=%s remote_task_id=%s scope=%s — "
+            "result completed locally; shipped + kept for polling "
+            "(GET /fed/v1/results/%s)",
+            envelope_id,
+            str(envelope.get("remote_task_id") or "-"),
+            origin or "-",
+            envelope_id,
+        )
+
     def _build_result_envelope(
         self,
         *,
@@ -706,7 +957,14 @@ class FederationDaemon:
         :class:`~federation.errors.TaskTooLargeForRoute` when the payload
         exceeds the manifest (terminal, like the forward); a seal failure
         is never a plaintext fallback — it raises.
+
+        B2 (Copilot #5): this write point IS the mirror task's completion —
+        releasing the in-flight slot its admission reserved (the executor's
+        result for the sender's stage id frees it before the write).
         """
+        self._release_inbound_slot(
+            str(envelope.get("remote_task_id") or "")
+        )
         manifest = self.registry.route_for(route)
         if manifest is None:
             log.warning(
@@ -1268,32 +1526,36 @@ class FederationDaemon:
         )
         if policy is None:
             return None
-        block = policy.block_reason()
-        if block == "parallel":
-            # the parallel axis lives on the outbound claim loop (where the
-            # slot is released on the reply) — the mirror leg is a pure
-            # credit-per-arrival budget (T-120: credit, not slot)
-            log.debug(
-                "FAIRUSE_MIRROR capability=%s sender=%s — parallel cap not "
-                "gated on the inbound leg (no release point)",
-                capability, sender,
-            )
-            policy.bump_budget()
-            return None
-        if block is None:
-            policy.bump_budget()
-            return None
+        stage_key = str(envelope.get("remote_task_id") or "") or message_id
         key = (sender, mirror_cap)
+        block = policy.block_reason()
         if block == "daily":
             # hard budget → reject (the DEC: no queue for the day's end)
             log.info(
                 "FAIRUSE_REJECTED capability=%s sender=%s reason=daily — "
                 "the daily budget is exhausted (hard cap, no queue)",
-                capability, sender or "-",
+                mirror_cap, sender or "-",
             )
             self._discard_inbox_file(path)
             return "skipped"
-        # rate / parallel → hold the task (bounded queue with a Frist)
+        if block is None:
+            # B2 (Copilot #5): admission reserves an in-flight slot NOW —
+            # ``claim_reasoned`` takes the parallel slot AND credits both
+            # budget windows atomically. The slot is held until the mirror
+            # task completes (its result ships on the T-249 return leg,
+            # ``_release_inbound_slot``) or the submission failed; at the
+            # parallel cap the task is queued below — no silent-through
+            # (the old bump-and-pass admitted over the cap, counters only).
+            ok, race = policy.claim_reasoned()
+            if ok:
+                self._inbound_policy_by_stage[stage_key] = policy
+                return None
+            # raced into exhaustion after the check — the same DEC
+            # semantics decide the overrun action per axis
+            block = race
+        # rate (or a raced parallel miss) → hold the task in the bounded
+        # queue with a Frist — the cap is enforced inbound, not only on
+        # the outbound claim loop
         verdict = self.limit_queue.hold(
             key, entry_id=message_id,
             detail={"path": str(path), "scope": drain_scope},
@@ -1303,10 +1565,16 @@ class FederationDaemon:
                 "FAIRUSE_REJECTED capability=%s sender=%s reason=queue-overflow "
                 "queue_key=%s — the bounded queue is at capacity; the task "
                 "is rejected",
-                capability, sender or "-", LimitQueue.format_key(key),
+                mirror_cap, sender or "-", LimitQueue.format_key(key),
             )
             self._discard_inbox_file(path)
             return "skipped"
+        if block == "parallel":
+            log.debug(
+                "FAIRUSE_HELD capability=%s sender=%s — the parallel cap is "
+                "reached; the task waits for a slot to free (bounded queue)",
+                mirror_cap, sender,
+            )
         self._fair_held[message_id] = {
             "key": key, "path": str(path), "scope": drain_scope,
         }
@@ -1318,6 +1586,25 @@ class FederationDaemon:
             path.unlink()
         except OSError as exc:
             log.warning("could not remove inbox file %s: %s", path, exc)
+
+    def _release_inbound_slot(self, stage_key: str) -> bool:
+        """Release the mirror-leg slot a submission's admission took (B2).
+
+        ``stage_key`` is the sender's ``remote_task_id`` (their stage
+        correlation id, message-id fallback — the key the admission bound
+        the policy under). The completion legs call this: the T-249 return
+        leg at the result write point (the executor's completion), and the
+        submission-failure path. A stale (pre-rebuild) reference releases
+        the rebuilt policy (B3 — the reservation travels with the grant
+        key). Returns ``True`` when a slot was actually released.
+        """
+        if not stage_key:
+            return False
+        policy = self._inbound_policy_by_stage.pop(stage_key, None)
+        if policy is None:
+            return False
+        policy.release()
+        return True
 
     def _fairuse_queue_sweep(self) -> int:
         """Maintenance pass over the hold queue (the Frist + re-tries).
@@ -1407,6 +1694,12 @@ class FederationDaemon:
             except CryptoError as e:
                 log.error("inbox v2 decrypt failed for scope %s: %s", scope, e)
                 return None
+            # D1 (Copilot-Runde 2): the same verified-fingerprint attribute
+            # the listener stamps on _self delivery rides the daemon-side
+            # transport-inbox decrypt too — the seal was verified against
+            # the pinned handle, so header["sender_fp"] is the VERIFIED
+            # sender (D1's attribution gate consumes it).
+            inner["_sender_fp"] = str(header.get("sender_fp") or "")
             emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
             return inner
         if "ciphertext" not in raw or "nonce" not in raw:
@@ -1438,6 +1731,10 @@ class FederationDaemon:
         except CryptoError as e:
             log.error("inbox decrypt failed for scope %s: %s", scope, e)
             return None
+        # D1 (Copilot-Runde 2): the v1 dual-read also carries the verified
+        # sender fingerprint (the seal proves the static key, the clear
+        # header names it — checked against the pinned handle at open).
+        inner["_sender_fp"] = str(header.get("sender_fp") or "")
         log.warning(
             "ENVELOPE_V1_DUAL_READ message_id=%s — legacy static-crypto_box "
             "envelope accepted during the T-111 transition (no forward "
@@ -1621,7 +1918,7 @@ class FederationDaemon:
                     )
                 submit_payload.setdefault("remote", self.fed_config.node_name)
                 submitted = self.client.submit_simple_task(
-                    capability,
+                    mirror_cap,
                     submit_payload,
                     name=f"federated:{message_id}",
                     owner_node_id=str(self.client.meta.get("node_id") or "")
@@ -1632,9 +1929,13 @@ class FederationDaemon:
                 # the local task id ↔ (origin, origin's stage id) record the
                 # completion poll needs. Durably (T-110 correlation table,
                 # result-return kind); without it a completed executor task
-                # would never produce a result message for the origin.
+                # would never produce a result message for the origin. The
+                # correlation rides the INBOUND capability name (the origin's
+                # name — the result message travels back verbatim), not the
+                # mirror-resolved local one.
                 self._record_result_return(
-                    message_id, envelope, capability, resolved_scope, submitted
+                    message_id, envelope, capability, resolved_scope,
+                    drain_scope, submitted,
                 )
                 log.info(
                     "MESSAGE_DECRYPTED→SUBMITTED message_id=%s capability=%s",
@@ -1650,6 +1951,11 @@ class FederationDaemon:
                 log.error(
                     "submit_simple_task failed for message_id=%s: %s",
                     message_id, exc,
+                )
+                # B2: the admission reserved an in-flight slot for nothing —
+                # release it (no leaked slot on a failed submission).
+                self._release_inbound_slot(
+                    str(envelope.get("remote_task_id") or "") or message_id
                 )
                 action = "skipped"
         elif direction == "reply" or etype == RESULT_TYPE:
@@ -2938,6 +3244,15 @@ class FederationDaemon:
                         "legacy inbox processing for %s failed: %s",
                         recipient.id, exc,
                     )
+            # C1 (Copilot-Runde 2): the executor's completion poll — a light
+            # check per inbox cycle for the open result-return correlations
+            # (the local tasks a federated forward was re-submitted as). A
+            # completed local task's result rides back to its origin from
+            # here; the poll is a no-op SELECT when nothing is open.
+            try:
+                self._result_return_cycle()
+            except Exception as exc:  # noqa: BLE001 — the poll must not kill the drain
+                log.error("result return cycle failed: %s", exc)
             self._sleep(self.inbox_interval)
 
     # ------------------------------------------------------------------ #
