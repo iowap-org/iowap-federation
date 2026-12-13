@@ -3335,10 +3335,7 @@ class FederationDaemon:
         Legacy per-recipient dirs (pre-migration files) are drained last.
         """
         while not self._stop_event.is_set():
-            try:
-                self._process_self_inbox()
-            except Exception as exc:  # noqa: BLE001 — a bad message must not kill the drain
-                log.error("inbox processing for %s failed: %s", _SELF_REMOTE, exc)
+            self._inbox_cycle()
             for name in list(self.registry.transports):
                 if self._stop_event.is_set():
                     break
@@ -3366,6 +3363,32 @@ class FederationDaemon:
             except Exception as exc:  # noqa: BLE001 — the poll must not kill the drain
                 log.error("result return cycle failed: %s", exc)
             self._sleep(self.inbox_interval)
+
+    def _inbox_cycle(self) -> int:
+        """One inbox cycle (B5, split out of ``_inbox_loop`` for tests).
+
+        F-01: the listener's ``_self`` inbox (HTTP-received messages) is
+        drained first, every cycle — it is not part of any transport tree.
+        Right after it the fair-use hold queue SWEEPS once per cycle
+        (``_fairuse_queue_sweep``): held tasks resume when the budget fits
+        and expire fristgerecht at the Frist — without the sweep they
+        would die quietly in the inbox (Copilot round 2 #5-B5). Returns
+        the number of queue entries that changed state (0 when the sweep
+        failed — the drain keeps running).
+        """
+        try:
+            self._process_self_inbox()
+        except Exception as exc:  # noqa: BLE001 — a bad message must not kill the drain
+            log.error("inbox processing for %s failed: %s", _SELF_REMOTE, exc)
+        # B5 (Copilot #5): the sweep rides the inbox cycle, fenced
+        # try/except like its neighbours — a sweep failure never kills
+        # the drain.
+        try:
+            changed = self._fairuse_queue_sweep()
+        except Exception as exc:  # noqa: BLE001 — the sweep must not kill the drain
+            log.error("fair-use queue sweep failed: %s", exc)
+            return 0
+        return int(changed or 0)
 
     # ------------------------------------------------------------------ #
     # Lifecycle
