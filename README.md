@@ -129,7 +129,7 @@ The full design document lives in **[docs/federation.md](docs/federation.md)**.
 
 | Phase | Scope | Tasks | Status |
 |-------|-------|-------|--------|
-| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, per-message E2EE, sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped) done; envelope-layer crypto, namespacing, grants, async leg open |
+| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, E2EE envelope v2 (T-111: PyNaCl secretstream hybrid, sealed at the Outbox write point, dual-read of legacy v1, plaintext fallback closed), sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped) done; namespacing, grants, async leg open |
 | 23 | P2P discovery | T-106 | later |
 | 24 | Channel model / gateway | T-107 | later |
 
