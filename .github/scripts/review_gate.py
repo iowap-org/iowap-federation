@@ -35,7 +35,7 @@ def _get(url: str) -> dict | list:
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.load(resp)
-        except Exception as exc:  # noqa: BLE001 - retry transport errors
+        except Exception:  # noqa: BLE001 - retry transport errors
             if attempt == 3:
                 raise
             time.sleep(5 * (attempt + 1))
