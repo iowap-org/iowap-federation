@@ -169,6 +169,10 @@ class NodeConfig:
     # ``envelope_v2_only`` is set, unless the node.yaml explicitly
     # overrides it (``federation.pairing_sign_required``).
     pairing_sign_required: bool = False
+    # F8 (security review 2026-12-13): the fail-closed crypto escape
+    # hatch — build the listener even when peers are configured but no
+    # crypto handles are (explicit plaintext-only opt-out, default off).
+    allow_plaintext_legacy: bool = False
     # T-116/T-121: the fair-use gate (enforcement + queue bounds).
     fairuse: FairUseConfig = field(default_factory=FairUseConfig)
 
@@ -307,6 +311,10 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
                 "NOT attach (explicit override: federation."
                 "pairing_sign_required)"
             )
+    # F8: the fail-closed crypto escape hatch (default False — a peering
+    # config without crypto handles refuses to build the listener).
+    allow_plaintext_legacy = bool(fed_section.get("allow_plaintext_legacy")
+                                  or False)
 
     return NodeConfig(
         node_name=raw.get("node_name", "federation"),
@@ -326,6 +334,9 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         ),
         # F7: the sign-required flag computed above.
         pairing_sign_required=pairing_sign_required,
+        # F8: the fail-closed crypto escape hatch (``federation.
+        # allow_plaintext_legacy`` in node.yaml).
+        allow_plaintext_legacy=allow_plaintext_legacy,
         fairuse=fairuse,
     )
 

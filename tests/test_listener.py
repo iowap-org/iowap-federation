@@ -40,6 +40,10 @@ def _listener_config(**overrides) -> NodeConfig:
         recipients=recipients,
         listener_token="fed_t_secret",
         offer=offer or [],
+        # F8: these listener tests exercise the legacy plaintext mode
+        # explicitly (no crypto handles) — the fail-closed guard is
+        # covered by its own security tests.
+        allow_plaintext_legacy=True,
     )
 
 
@@ -101,6 +105,8 @@ def test_dual_read_legacy_peer_tokens_accepted(tmp_path):
                     {"id": "fed-b", "endpoint": "https://x", "token": "fed_t_peer"}
                 ],
                 "listener_token": "fed_t_shared",
+                # F8: the migrated legacy pairing rides plaintext here.
+                "allow_plaintext_legacy": True,
             },
         }
     )

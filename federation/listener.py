@@ -391,6 +391,26 @@ def create_listener_app(
     default 48 h) or more than 300 s in the future is rejected the same
     way (state key ``max_message_age_s``).
     """
+    # F8 (security review 2026-12-13): FAIL CLOSED — a listener that faces
+    # configured peers but has no crypto handle configured accepts nothing
+    # but plaintext (and plaintext is closed for everything but the
+    # handshake, M4/N3), so the build itself must fail loudly: peers CAN be
+    # configured, the channel cannot deliver sealed envelopes without the
+    # receiver handles. The explicit escape hatch
+    # (``federation.allow_plaintext_legacy: true``) documents the
+    # plaintext-only legacy listener.
+    if (
+        crypto is None
+        and (config.recipients or config.legacy_peer_tokens)
+        and not config.allow_plaintext_legacy
+    ):
+        raise RuntimeError(
+            "F8 fail-closed: peering is configured but no crypto handles "
+            "(crypto=) — this listener would silently refuse every sealed "
+            "envelope. Configure the receiver crypto handles for your "
+            "pairings, or set federation.allow_plaintext_legacy: true to "
+            "explicitly run plaintext-only."
+        )
     app = FastAPI(title="IOWAP FedNode", version="0.1.0")
 
     accepted = _accepted_token_peers(config)

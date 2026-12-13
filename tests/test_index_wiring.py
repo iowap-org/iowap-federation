@@ -574,6 +574,8 @@ def test_listener_inserts_and_marks_processed_on_inbox_post(tmp_path, idx):
             )
         ],
         listener_token="fed_t_secret",
+        # F8: index-wiring tests run the plaintext legacy mode on purpose.
+        allow_plaintext_legacy=True,
     )
     inbox = tmp_path / "inbox"
     app = create_listener_app(config, inbox_dir=inbox, index=idx)
@@ -608,6 +610,8 @@ def test_listener_without_index_still_works(tmp_path):
             Recipient(id="fed-b", age_recipient="", routes=("http~https://b",))
         ],
         listener_token="fed_t_secret",
+        # F8: plaintext legacy mode is the point of this regression guard.
+        allow_plaintext_legacy=True,
     )
     inbox = tmp_path / "inbox"
     app = create_listener_app(config, inbox_dir=inbox)

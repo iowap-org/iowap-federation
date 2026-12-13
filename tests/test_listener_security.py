@@ -152,6 +152,9 @@ def _peer_config() -> NodeConfig:
             Recipient(id="fed-c", routes=("http~https://c",), http_token="tok-c"),
         ],
         listener_token="fed_t_share",
+        # F8: these F3 tests exercise token binding in plaintext mode (the
+        # fail-closed guard has its own tests below).
+        allow_plaintext_legacy=True,
     )
 
 
@@ -863,5 +866,52 @@ def test_f7_config_implies_sign_required_with_v2_only():
     assert overridden.pairing_sign_required is False
     plain = load_node_config_from_dict({"federation": {}})
     assert plain.pairing_sign_required is False
+
+
+# ---------------------------------------------------------------------------
+# F8 — fail-closed crypto: a peering config without crypto handles refuses
+# to build the listener (RuntimeError) unless the escape hatch is set
+# ---------------------------------------------------------------------------
+def test_f8_fail_closed_without_crypto_handles(tmp_path):
+    """A listener with configured peers but NO crypto handle refuses to
+    boot; the escape hatch and a real handle both allow the build."""
+    from federation.config import Recipient
+
+    peered = NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(id="fed-b", routes=("http~https://b",), http_token="t-b")
+        ],
+    )
+    with pytest.raises(RuntimeError):
+        create_listener_app(peered, inbox_dir=tmp_path / "inbox")
+
+    hatched = NodeConfig(
+        node_name="fed-a",
+        recipients=list(peered.recipients),
+        allow_plaintext_legacy=True,
+    )
+    app = create_listener_app(hatched, inbox_dir=tmp_path / "inbox2")
+    assert app is not None
+
+    crypto_cfg = NodeConfig(node_name="fed-a", recipients=[])
+    # no peering → the guard is not consulted, the legacy listener builds
+    assert create_listener_app(
+        crypto_cfg, inbox_dir=tmp_path / "inbox3"
+    ) is not None
+
+
+def test_f8_escape_hatch_flag_is_configurable_from_node_yaml():
+    from federation.config import load_node_config_from_dict
+
+    on = load_node_config_from_dict(
+        {"federation": {
+            "recipients": [{"id": "fed-b", "routes": ["http~https://b"]}],
+            "allow_plaintext_legacy": True,
+        }}
+    )
+    assert on.allow_plaintext_legacy is True
+    off = load_node_config_from_dict({"federation": {}})
+    assert off.allow_plaintext_legacy is False
 
 

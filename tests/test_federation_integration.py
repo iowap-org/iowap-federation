@@ -86,7 +86,14 @@ def node_b_on_a(isolated_fs: Path) -> NodeConfig:
     listener token is ``listener_token``; the recipient carries the route.
     """
     A = Recipient(id="fed-a", age_recipient="", routes=("http~https://fed-a:8791",))
-    return NodeConfig(node_name="fed-b", recipients=[A], listener_token="tok-a")
+    # F8: the integration fixture runs the plaintext legacy listener mode
+    # (no crypto handles configured for the harness node).
+    return NodeConfig(
+        node_name="fed-b",
+        recipients=[A],
+        listener_token="tok-a",
+        allow_plaintext_legacy=True,
+    )
 
 
 @pytest.fixture
