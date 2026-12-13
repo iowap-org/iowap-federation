@@ -650,15 +650,11 @@ def test_milestone_two_nodes_exchange_capabilities_within_interval_deduped(
     assert a.daemon._exchange_cycle() == 1
     # T-111: the outbox file is sealed at the write point (M2) — route in
     # the clear (the transport resolves it), the body needs B's handle.
-    a_sealed = json.loads(
-        next(
-            f.read_text()
-            for f in sorted(
-                (isolated_fs / "federation" / "outbox" / "http").rglob("*.json")
-            )
-            if f.is_file()
-        )
-    )
+    # Both nodes share one transport tree: pin the file BEFORE B's cycle so
+    # the later reads cannot pick B's file (uuid sort order is random).
+    a_outbox = isolated_fs / "federation" / "outbox" / "http"
+    a_path = next(f for f in sorted(a_outbox.rglob("*.json")) if f.is_file())
+    a_sealed = json.loads(a_path.read_text())
     assert "ciphertext" in a_sealed and "payload" not in a_sealed
     assert a_sealed["route"] == f"http~https://{a.remote}:8791"
     a_inner = envelope_open(b.recipient_crypto(), a_sealed)[0]
@@ -678,15 +674,13 @@ def test_milestone_two_nodes_exchange_capabilities_within_interval_deduped(
     # --- B's exchange: the open subscription request reaches A ------------- #
 
     assert b.daemon._exchange_cycle() == 1
-    b_sealed = json.loads(
-        next(
-            f.read_text()
-            for f in sorted(
-                (isolated_fs / "federation" / "outbox" / "http").rglob("*.json")
-            )
-            if f.is_file()
-        )
+    # B's cycle added one file to the shared tree — the one NOT read for A.
+    b_path = next(
+        f
+        for f in sorted(a_outbox.rglob("*.json"))
+        if f.is_file() and f.name != a_path.name
     )
+    b_sealed = json.loads(b_path.read_text())
     b_inner = envelope_open(a.recipient_crypto(), b_sealed)[0]
     assert b_inner["payload"]["subscriptions"] == ["image.mflux"]
 
