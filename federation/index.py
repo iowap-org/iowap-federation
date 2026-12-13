@@ -630,7 +630,7 @@ class MetadataIndex:
                     task_id,
                     stage_id,
                     _utcnow_iso(),
-                    kind or CORRELATION_KIND_FORWARD,
+                    kind or self.CORRELATION_KIND_FORWARD,
                 ),
             )
             return cur.rowcount > 0
