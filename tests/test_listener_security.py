@@ -355,9 +355,118 @@ def test_f3_legacy_shared_mode_warns_on_results_and_ack(tmp_path, caplog):
     assert any("legacy shared" in rec.message for rec in caplog.records)
 
 # ---------------------------------------------------------------------------
-# F2 — envelope freshness (created_at mandated for v2, age window) + the
-# persistent replay guard
+# F4 — rotation instead of shedding: a grace window protects fresh ACKed
+# messages; only aged backlog is shed beyond the cap, otherwise 429
 # ---------------------------------------------------------------------------
+def test_f4_fresh_backlog_over_cap_is_refused_429(tmp_path):
+    """Flood constellation: the inbox is at cap with FRESH files — the new
+    POST gets 429 (Retry-After) instead of shedding fresh ACKed work."""
+    import os
+    import time
+
+    cfg = _plain_config()
+    inbox = tmp_path / "inbox"
+    app = create_listener_app(cfg, inbox_dir=inbox, inbox_max_files=2)
+    tc = TestClient(app)
+    for i in range(2):
+        (inbox / f"fresh-{i}.json").write_text('{"message_id": "f"}')
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "flood-1", "type": "task", "payload": {}},
+        headers=AUTH,
+    )
+    assert r.status_code == 429, r.json()
+    assert int(r.headers.get("Retry-After", "0")) > 0
+    # nothing was deleted, nothing was written
+    assert sorted(p.name for p in inbox.glob("*.json")) == [
+        "fresh-0.json",
+        "fresh-1.json",
+    ]
+    assert not (inbox / "flood-1.json").exists()
+    # the refused message can retry cleanly (no replay-slot leak): age the
+    # backlog artificially and post again
+    old = time.time() - 700
+    for p in inbox.glob("*.json"):
+        os.utime(p, (old, old))
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "flood-1", "type": "task", "payload": {}},
+        headers=AUTH,
+    )
+    assert r.status_code == 202, r.json()
+
+
+def test_f4_aged_backlog_is_shed_not_refused(tmp_path):
+    """An aged backlog file beyond the cap is shed to make room — the fresh
+    POST lands (202), the oldest aged file is gone, fresh ones survive."""
+    import os
+    import time
+
+    inbox = tmp_path / "inbox"
+    app = create_listener_app(
+        _plain_config(), inbox_dir=inbox, inbox_max_files=2
+    )
+    tc = TestClient(app)
+    old = time.time() - 700
+    (inbox / "old-1.json").write_text('{"message_id": "o"}')
+    os.utime(inbox / "old-1.json", (old, old))
+    (inbox / "fresh-1.json").write_text('{"message_id": "n"}')
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "new-1", "type": "task", "payload": {}},
+        headers=AUTH,
+    )
+    assert r.status_code == 202
+    names = sorted(p.name for p in inbox.glob("*.json"))
+    assert names == ["fresh-1.json", "new-1.json"]
+
+
+def test_f4_shed_grace_is_configurable(tmp_path):
+    """federation.inbox_shed_grace_seconds (default 600 s) drives the
+    window: a tighter grace lets a 120 s-old file be shed."""
+    import os
+    import time
+
+    from federation.config import NodeConfig
+
+    inbox = tmp_path / "inbox"
+    cfg = NodeConfig(
+        node_name="fed-a", recipients=[], listener_token="fed_t_secret",
+        inbox_shed_grace_seconds=60.0,
+    )
+    app = create_listener_app(cfg, inbox_dir=inbox, inbox_max_files=1)
+    tc = TestClient(app)
+    recent = time.time() - 120  # older than the 60 s grace, fresher than 600 s
+    (inbox / "recent.json").write_text('{"message_id": "r"}')
+    os.utime(inbox / "recent.json", (recent, recent))
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "new-1", "type": "task", "payload": {}},
+        headers=AUTH,
+    )
+    assert r.status_code == 202, r.json()
+    assert [p.name for p in inbox.glob("*.json")] == ["new-1.json"]
+
+
+def test_f4_rotate_inbox_429s_when_nothing_is_aged(tmp_path):
+    """The rotation helper raises the 429 (Retry-After) itself when the
+    excess candidates are all fresh — and sheds the aged ones otherwise."""
+    import os
+    import time
+
+    from federation.listener import _rotate_inbox
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    for i in range(3):
+        (inbox / f"m-{i}.json").write_text("{}")
+    with pytest.raises(HTTPException) as excinfo:
+        _rotate_inbox(inbox, 2, grace_seconds=600.0, now=time.time())
+    assert excinfo.value.status_code == 429
+    old = time.time() - 700
+    os.utime(inbox / "m-0.json", (old, old))
+    assert _rotate_inbox(inbox, 2, grace_seconds=600.0, now=time.time()) == 1
+
 def _fresh_v2_fixtures(tmp_path: Path):
     """A→B key material (B is the listener, A the sender) + a v2 listener."""
     from tests.test_listener import _listener_config, _v2_listener_fixtures

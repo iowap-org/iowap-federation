@@ -159,6 +159,11 @@ class NodeConfig:
     # envelope must fit — ``created_at`` older than this is stale (409).
     # Default 48 h; ``federation.max_message_age_seconds`` in node.yaml.
     max_message_age_seconds: float = 48 * 3600.0
+    # F4 (security review 2026-12-13): inbox rotation sheds only backlog
+    # files older than this grace window; when everything beyond the cap is
+    # still fresh, the POST is refused with 429 instead of shedding fresh
+    # ACKed work. ``federation.inbox_shed_grace_seconds`` in node.yaml.
+    inbox_shed_grace_seconds: float = 600.0
     # T-116/T-121: the fair-use gate (enforcement + queue bounds).
     fairuse: FairUseConfig = field(default_factory=FairUseConfig)
 
@@ -293,6 +298,10 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         # F2: the freshness window (seconds; must be > 0).
         max_message_age_seconds=float(
             fed_section.get("max_message_age_seconds", 48 * 3600)
+        ),
+        # F4: the inbox shed grace (seconds; must be > 0).
+        inbox_shed_grace_seconds=float(
+            fed_section.get("inbox_shed_grace_seconds", 600)
         ),
         fairuse=fairuse,
     )

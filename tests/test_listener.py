@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from federation.config import NodeConfig, Recipient, load_node_config_from_dict
@@ -370,26 +371,64 @@ def test_healthz_no_auth(client):
 # inbox rotation (F-04 groundwork)
 # --------------------------------------------------------------------- #
 def test_rotate_inbox_sheds_oldest_beyond_cap(tmp_path):
+    """F4 contract: beyond the cap only AGED files are shed — the direct
+    helper call backdates the shed candidates accordingly."""
+    import os
+    import time
+
     from federation.listener import _rotate_inbox
 
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     names = [f"m-{i}.json" for i in range(5)]
+    old = time.time() - 700  # older than the default 600 s grace
     for n in names:
-        (inbox / n).write_text('{"message_id": "x"}')
-    assert _rotate_inbox(inbox, 5) == 0  # at cap → nothing removed
-    assert _rotate_inbox(inbox, 2) == 3  # the 3 oldest are shed
+        p = inbox / n
+        p.write_text('{"message_id": "x"}')
+        os.utime(p, (old, old))
+    assert _rotate_inbox(inbox, 5, grace_seconds=600.0, now=time.time()) == 0
+    assert _rotate_inbox(inbox, 2, grace_seconds=600.0, now=time.time()) == 3
     assert sorted(p.name for p in inbox.glob("*.json")) == ["m-3.json", "m-4.json"]
+    # F4: a FRESH file beyond the cap is NOT shed — the caller gets 429
+    now = time.time()
+    os.utime(inbox / "m-3.json", (now, now))
+    os.utime(inbox / "m-4.json", (now, now))
+    (inbox / "m-5.json").write_text("{}")  # 3 files, cap 2, all fresh
+    with pytest.raises(HTTPException) as excinfo:
+        _rotate_inbox(inbox, 2, grace_seconds=600.0, now=now)
+    assert excinfo.value.status_code == 429
 
 
 def test_inbox_post_rotates_over_cap(tmp_path):
-    """POST beyond the cap: the freshly accepted message survives."""
+    """POST beyond the cap: the freshly accepted message survives; the
+    aged backlog is shed (F4: fresh backlog would be a 429 instead)."""
+    import os
+    import time
+
     inbox = tmp_path / "inbox"
     cfg = _listener_config()
     app = create_listener_app(cfg, inbox_dir=inbox, inbox_max_files=2)
     tc = TestClient(app)
     for i in range(2):
         (inbox / f"backlog-{i}.json").write_text('{"message_id": "b"}')
+    # F4: fresh backlog → the write is REFUSED with 429, nothing deleted
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={
+            "message_id": "m-fresh", "type": "task", "direction": "forward",
+            "capability": "image.gen", "remote_task_id": "s", "payload": {},
+        },
+        headers=auth_headers(),
+    )
+    assert r.status_code == 429
+    assert [p.name for p in inbox.glob("*.json")] == [
+        "backlog-0.json", "backlog-1.json",
+    ]
+    # aged backlog → the oldest is shed to make room, the new file lands
+    old = time.time() - 700
+    for i in range(2):
+        p = inbox / f"backlog-{i}.json"
+        os.utime(p, (old, old))
     r = tc.post(
         "/fed/v1/inbox",
         json={
@@ -407,14 +446,21 @@ def test_inbox_post_rotates_over_cap(tmp_path):
 
 
 def test_rotate_inbox_ignores_atomic_temp_files(tmp_path):
+    """Atomic-write temps (dot-leading) are never shed; the shed candidate
+    selection with the F4 grace works on the visible backlog only."""
+    import os
+    import time
+
     from federation.listener import _rotate_inbox
 
     inbox = tmp_path / "inbox"
     inbox.mkdir()
+    old = time.time() - 700
     (inbox / "m-1.json").write_text("{}")
-    (inbox / "m-2.json").write_text("{}")
+    os.utime(inbox / "m-1.json", (old, old))
+    (inbox / "m-2.json").write_text("{}")  # fresh — beyond cap, under grace
     (inbox / ".tmp_m-1_abc.json").write_text("{}")  # atomic-write temp file
-    _rotate_inbox(inbox, 1)
+    assert _rotate_inbox(inbox, 1, grace_seconds=600.0, now=time.time()) == 1
     assert sorted(p.name for p in inbox.glob("*.json")) == [
         ".tmp_m-1_abc.json",
         "m-2.json",

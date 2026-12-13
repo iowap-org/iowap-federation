@@ -258,7 +258,22 @@ def test_listener_writes_stay_bounded_under_load(isolated_fs, node_b_on_a, liste
     assert INBOX_MAX_FILES == 1000
     for i in range(5):
         (inbox / f"cap-{i}.json").write_text(json.dumps({"message_id": f"cap-{i}"}))
-    removed = _rotate_inbox(inbox, 3)
+    # F4: only files older than the shed grace may be shed — age every
+    # backlog file here (staggered, backlog older than the cap files) so
+    # the boundary behaviour (oldest shed first) is what the assertion
+    # below checks, not the fresh-refusal branch.
+    import os
+    import time
+
+    base = time.time() - 700
+    # old-0..2 + fresh-1 shed first, cap-0/1 next; cap-2..4 (newest) survive
+    for i, name in enumerate(
+        ["old-0.json", "old-1.json", "old-2.json", "fresh-1.json"]
+    ):
+        os.utime(inbox / name, (base, base))
+    for i in range(5):
+        os.utime(inbox / f"cap-{i}.json", (base + 5 + i, base + 5 + i))
+    removed = _rotate_inbox(inbox, 3, grace_seconds=600.0, now=time.time())
     files = sorted(p.name for p in inbox.glob("*.json"))
     assert files == ["cap-2.json", "cap-3.json", "cap-4.json"]
     # old-0..2 + fresh-1 + cap-0/1 were shed — the 6 oldest files

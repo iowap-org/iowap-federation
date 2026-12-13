@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -182,20 +183,34 @@ def _bearer(authorization: str | None) -> str | None:
     return authorization.split(" ", 1)[1].strip() or None
 
 
-def _rotate_inbox(inbox_dir: Path, max_files: int) -> int:
-    """Delete the oldest ``*.json`` files in ``inbox_dir`` beyond the cap.
+def _rotate_inbox(
+    inbox_dir: Path,
+    max_files: int,
+    grace_seconds: float = 600.0,
+    *,
+    now: float | None = None,
+    reserve: int = 0,
+) -> int:
+    """Rotate (shed) the inbox backlog beyond the cap — AGED files only.
 
-    Part of the F-01 fix (the daemon now drains this directory) — the cap
-    still bounds an under-drained backlog: when the daemon keeps up, files
-    are removed within seconds anyway; when it does not, the oldest files
-    are shed instead of the disk filling. Temp files from
-    :func:`federation.lifecycle.atomic_write_bytes` (``.tmp_*.json``) are
-    left alone — ``glob("*.json")`` skips their leading dot.
+    F4 (security review 2026-12-13): the old behaviour shed the oldest
+    files unconditionally, but those are the freshly ACKed messages a
+    slow-draining peer is re-transmitting — shedding them destroys work
+    the replay guard already forgot (a lost message, silently). Only
+    files whose ``mtime < now - grace_seconds`` are shed; when the excess
+    candidates are ALL still fresh, this raises ``HTTP 429`` with a
+    ``Retry-After: grace_seconds`` header — the sender backs off, the
+    backlog ages out, the daemon drains.
 
-    Returns the number of files removed. Never raises: a rotation failure
-    must not fail the accepted POST.
+    ``reserve`` counts the message the caller is about to write: the
+    rotation makes room for ``len(files) + reserve`` vs ``max_files`` so
+    the cap holds *after* the accepted write.
+
+    Returns the number of files removed. Never deletes a fresh file.
     """
     max_files = max(1, int(max_files))
+    grace = max(0.0, float(grace_seconds))
+    now_ts = time.time() if now is None else float(now)
     try:
         files = [
             p
@@ -205,7 +220,7 @@ def _rotate_inbox(inbox_dir: Path, max_files: int) -> int:
     except OSError as exc:
         log.warning("inbox rotation: could not list %s: %s", inbox_dir, exc)
         return 0
-    excess = len(files) - max_files
+    excess = len(files) + max(0, int(reserve)) - max_files
     if excess <= 0:
         return 0
     ordered: list[tuple[int, str, Path]] = []
@@ -216,8 +231,34 @@ def _rotate_inbox(inbox_dir: Path, max_files: int) -> int:
             key = (0, p.name)  # unstatable → oldest-first (delete candidate)
         ordered.append((key[0], key[1], p))
     ordered.sort()
+    candidates = ordered[:excess]
+    # F4: only files past the grace window may be shed. A candidate whose
+    # stat failed is mtime-0 (ancient) → sheddable.
+    sheddable: list[Path] = []
+    for _mtime, _name, p in candidates:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        if mtime < now_ts - grace:
+            sheddable.append(p)
+    if not sheddable:
+        log.warning(
+            "INBOX_CAP_GRACE dir=%s cap=%d files=%d — backlog beyond the "
+            "cap but all candidates are fresher than %.0fs; refusing the "
+            "message (429)",
+            inbox_dir, max_files, len(files), grace,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "inbox backlog is over the cap and every excess file is "
+                "still inside the shed grace window — retry later"
+            ),
+            headers={"Retry-After": str(int(grace) if grace >= 1 else 1)},
+        )
     removed = 0
-    for _mtime, _name, p in ordered[:excess]:
+    for p in sheddable:
         try:
             p.unlink()
             removed += 1
@@ -225,8 +266,8 @@ def _rotate_inbox(inbox_dir: Path, max_files: int) -> int:
             log.warning("inbox rotation: could not remove %s: %s", p, exc)
     if removed:
         log.warning(
-            "INBOX_ROTATED dir=%s removed=%d over cap=%d",
-            inbox_dir, removed, max_files,
+            "INBOX_ROTATED dir=%s removed=%d over cap=%d (grace=%.0fs)",
+            inbox_dir, removed, max_files, grace,
         )
     return removed
 
@@ -390,6 +431,8 @@ def create_listener_app(
         # F2: the freshness window (config federation.max_message_age_seconds,
         # default 48 h) — the staleness check in ``post_inbox``.
         "max_message_age_s": float(config.max_message_age_seconds),
+        # F4: the inbox shed grace (config inbox_shed_grace_seconds).
+        "inbox_shed_grace_s": float(config.inbox_shed_grace_seconds),
         "receiver_ack": ack_ledger,
         # T-103 metadata index (optional). When wired, every accepted inbox
         # POST inserts a metadata row (receiver side) + is marked processed.
@@ -663,6 +706,23 @@ def create_listener_app(
                 content=inbox_rejected(message_id, reason="schema-pin"),
             )
 
+        # F4: make room BEFORE the write (and BEFORE the replay guard — a
+        # refused POST must not consume a dedupe slot). An aged backlog is
+        # shed; a fully fresh backlog over the cap refuses the POST with
+        # 429 Retry-After and deletes nothing.
+        try:
+            _rotate_inbox(
+                Path(state["inbox_dir"]),
+                int(state["inbox_max_files"]),
+                float(state["inbox_shed_grace_s"]),
+                reserve=1,
+            )
+        except HTTPException:
+            # deliberate refusal — propagate as 429 without side effects
+            raise
+        except Exception as exc:  # noqa: BLE001 — rotation must not kill the POST
+            log.warning("inbox rotation failed: %s", exc)
+
         # Replay guard — reject a duplicate *before* the inbox write. The
         # guard emits MESSAGE_REJECTED on its own; we surface an inline
         # ``rejected`` ACK so the sender can move the outbox file to
@@ -689,8 +749,17 @@ def create_listener_app(
         payload_bytes = json.dumps(envelope, sort_keys=True).encode("utf-8")
         atomic_write_bytes(dest, payload_bytes)
         # F-04 groundwork: bound the durable backlog after every accepted
-        # write (the newest file survives; the oldest backlog is shed).
-        _rotate_inbox(Path(state["inbox_dir"]), int(state["inbox_max_files"]))
+        # write — F4 moved the rotation before the write (a fresh backlog
+        # refuses the POST, an aged one is shed); this after-call is the
+        # belt for a directory the daemon drained while we rotated.
+        try:
+            _rotate_inbox(
+                Path(state["inbox_dir"]),
+                int(state["inbox_max_files"]),
+                float(state["inbox_shed_grace_s"]),
+            )
+        except Exception:  # noqa: BLE001 — never fail the accepted POST
+            pass
         # T-103: index the accepted message (receiver side). ``mark_processed``
         # is set here because the inbox write *is* the durable record; the
         # daemon's inbox processor will re-confirm via its own ``mark_processed``.
