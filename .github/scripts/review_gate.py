@@ -19,6 +19,8 @@ import sys
 import time
 import urllib.request
 
+from gate_verdict import verdict_of  # the R3-7a anchored-verdict contract
+
 REPO = os.environ["GITHUB_REPOSITORY"]
 PR = os.environ.get("PR_NUMBER", "")
 MODE = os.environ.get("REVIEW_MODE", "gate")
@@ -76,11 +78,14 @@ def verdict(pr: int) -> str:
     # pull_request = the merge sha — accept it, else fall back to the PR
     # head sha).
     heads = _pr_heads(pr)
-    passed = [
-        c
-        for c in comments
-        if "Gate" in c["body"][:200] and "PASS" in c["body"][:200]
-    ]
+    # R3-7a (Copilot review round 3): only the line-anchored
+    # `Gate <n>: PASS` verdict at the comment start counts — the old
+    # substring rule ("PASS" in body[:200]) green-lit refusal prose
+    # bound to the head sha ("Gate did not PASS" + sha). The comment
+    # format contract (anchored verdict line 1, head sha last line,
+    # no anchored FAIL line retracting the pass) lives in
+    # gate_verdict.py — this script and the test suite share it.
+    passed = [c for c in comments if verdict_of(c["body"]) == "PASS"]
     for c in reversed(passed):
         for line in reversed(c["body"].strip().splitlines()[-3:]):
             sha = line.strip().lstrip("`").rstrip("`").strip()
