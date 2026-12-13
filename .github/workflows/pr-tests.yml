@@ -11,6 +11,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout iowap-node sibling (the tests stub the node framework)
+        uses: actions/checkout@v4
+        with:
+          repository: iowap-org/iowap-node
+          path: iowap-node
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -21,16 +26,19 @@ jobs:
       - name: Lint (ruff, CI profile)
         run: ruff check federation tests
       - name: Tests (pytest, full stack)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/iowap-node
         run: python -m pytest -q
 
-  # Merge gate: a separate human/AI review verdict must be GREEN before the
-  # PR may merge. REVIEW_MODE chooses who provides the verdict:
+  # Merge gate: an independent review verdict must be GREEN before the PR
+  # becomes mergeable. The merge itself stays with Ronny (no auto-merge,
+  # 2026-12-13). REVIEW_MODE chooses who provides the verdict:
   #   copilot — GitHub Copilot code review (requires Copilot seats + the repo
   #             setting "Copilot → Code review"; Copilot reviews the PR on its
   #             own, this job only waits for its verdict)
-  #   gate    — the code-reviewer gate cards post a review comment starting
-  #             with "Gate N — ...: PASS" (Ronny 2026-12-13 fallback while no
-  #             Copilot seat is on the org)
+  #   gate    — the code-reviewer gate cards post a review comment containing
+  #             "Gate <n> ...: PASS" (2026-12-13 fallback while the org has
+  #             no Copilot seat)
   review-gate:
     needs: tests
     runs-on: ubuntu-latest
@@ -43,20 +51,3 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: python ./.github/scripts/review_gate.py
-
-  # With tests + gitleaks + review-gate green and auto-merge allowed on the
-  # repo, the merge fires automatically (rule 2026-12-13: green = merge,
-  # red = report).
-  automerge:
-    needs: [tests, review-gate]
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Enable auto-merge for this PR
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh pr merge "${{ github.event.pull_request.number }}" \
-            --repo "${{ github.repository }}" --auto --squash \
-            --subject "merge: ${{ github.event.pull_request.title }}"
