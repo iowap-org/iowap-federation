@@ -1,4 +1,5 @@
 import pytest
+
 from federation.transport import Transport, create_transport
 from federation.transports.http_transport import HttpTransport
 

@@ -55,7 +55,8 @@ from federation.ack import (
 )
 from federation.config import NodeConfig, load_node_config
 from federation.crypto import Crypto, CryptoError, SizeGuard, V2Crypto
-from federation.envelope import _is_v2_envelope, open as envelope_open
+from federation.envelope import _is_v2_envelope
+from federation.envelope import open as envelope_open
 from federation.index import MetadataIndex
 from federation.lifecycle import (
     MessageState,
@@ -168,14 +169,14 @@ def create_listener_app(
     config: NodeConfig,
     *,
     inbox_dir: Path | None = None,
-    crypto: "Crypto | V2Crypto | None" = None,
+    crypto: Crypto | V2Crypto | None = None,
     size_guard: SizeGuard | None = None,
     replay_guard: ReplayGuard | None = None,
     receiver_ack: ReceiverAck | None = None,
     index: MetadataIndex | None = None,
     inbox_max_files: int | None = None,
     envelope_v2_only: bool | None = None,
-    result_store: "MetadataIndex | None" = None,
+    result_store: MetadataIndex | None = None,
 ) -> FastAPI:
     """Build the FedNode listener FastAPI app.
 
@@ -292,7 +293,7 @@ def create_listener_app(
           (legacy listeners); otherwise 400 — the E2EE fallback is
           closed (M4/N3).
         """
-        crypto_box: "Crypto | V2Crypto | None" = state["crypto"]
+        crypto_box: Crypto | V2Crypto | None = state["crypto"]
         try:
             raw = json.loads(body)
         except json.JSONDecodeError as e:

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,6 @@ from federation.exchange import ExchangeManager
 from federation.fairuse import (
     FairUseRegistry,
     LimitQueue,
-    day_window_key,
     parse_grant,
 )
 from federation.federation_node import FederationDaemon
@@ -45,7 +44,6 @@ from federation.pairing import (
 )
 from tests.test_federation_node import register
 from tests.test_pairing_gate import write_inbox_file
-
 
 # --------------------------------------------------------------------- #
 # Local doubles (the W2/W3/W5 fixture conventions, claim-capable)
@@ -64,26 +62,26 @@ class QueueingRelayClient:
         self.heartbeat_calls: list[tuple[list, dict, Any]] = []
         self._backoff = 0.0
 
-    def heartbeat(self, caps, in_flight, pairings=None):  # noqa: ANN001
+    def heartbeat(self, caps, in_flight, pairings=None):
         self.heartbeat_calls.append((caps, in_flight, pairings))
         return {"status": "ok"}
 
-    def claim(self, capability):  # noqa: ANN001
+    def claim(self, capability):
         self.claim_calls.append(capability)
         if self._claims:
             return self._claims.pop(0)
         return None
 
-    def complete(self, task_id, stage_id, result):  # noqa: ANN001
+    def complete(self, task_id, stage_id, result):
         self.complete_calls.append((task_id, stage_id, result))
         return {"status": "ok"}
 
     def submit_simple_task(self, capability, payload, *, name="", priority=0,
-                           owner_node_id=None):  # noqa: ANN001
+                           owner_node_id=None):
         self.submit_calls.append((capability, payload, name, priority))
         return {"task_id": f"local-{len(self.submit_calls)}"}
 
-    def get_task(self, task_id):  # noqa: ANN001
+    def get_task(self, task_id):
         return {"task_id": task_id, "stages": []}
 
     def maybe_refresh_token(self) -> None:
@@ -94,7 +92,7 @@ class QueueingRelayClient:
 
 
 def utc(y: int, m: int, d: int, hh: int = 0, mm: int = 0) -> datetime:
-    return datetime(y, m, d, hh, mm, tzinfo=timezone.utc)
+    return datetime(y, m, d, hh, mm, tzinfo=UTC)
 
 
 class FixedClock:
@@ -291,7 +289,7 @@ class TestBilateralEnforcement:
         assert (utc(2026, 10, 22, 15, 0)).isoformat() in queued[-1].getMessage()
         # visibility: the queue shows one held entry
         snap = node.daemon.limit_queue.snapshot()
-        assert snap.get(f"fed-b:image.mflux") == 1
+        assert snap.get("fed-b:image.mflux") == 1
 
     def test_queue_expiry_rejects_structured_never_silent(
         self, isolated_fs: Path, caplog,

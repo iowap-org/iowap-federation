@@ -8,13 +8,11 @@ returns canned responses that mirror the listener's contract.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import httpx
 import pytest
 
 from federation.transports.http_transport import HttpTransport
-
 
 TOKEN = "fed_t_test_token"
 URL = "https://fed-b.example"

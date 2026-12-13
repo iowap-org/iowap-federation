@@ -54,9 +54,10 @@ import random
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from federation.crypto import ReplayCache
 
@@ -319,7 +320,7 @@ class Lifecycle:
 
     # -- retry -----------------------------------------------------------
 
-    def record_retry(self, policy: "RetryPolicy") -> float:
+    def record_retry(self, policy: RetryPolicy) -> float:
         """Record one retry attempt. Returns the next backoff delay (s).
 
         Increments ``retry_count``; if that exceeds the policy's
@@ -560,7 +561,7 @@ class LifecycleRegistry:
         with self._lock:
             return sum(1 for lc in self._by_id.values() if lc.state is state)
 
-    def pending_acks(self) -> list["Lifecycle"]:
+    def pending_acks(self) -> list[Lifecycle]:
         """Lifecycle objects currently in ``SENT`` / ``PENDING_REMOTE_RESPONSE``.
 
         These are the messages the sync loop must keep retrying until ACK.

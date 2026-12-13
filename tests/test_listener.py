@@ -200,9 +200,9 @@ def test_inbox_rejects_duplicate_with_409_and_inline_rejected_ack(client, tmp_pa
 # E2EE inbox (T-101 + T-102 wiring)
 # --------------------------------------------------------------------- #
 def test_inbox_decrypts_ciphertext_envelope_when_crypto_configured(tmp_path):
+    from federation.config import NodeConfig, Recipient
     from federation.crypto import Crypto, generate_keypair
     from federation.envelope import build_plaintext_envelope, seal
-    from federation.config import NodeConfig, Recipient
 
     a_pk, a_sk = generate_keypair()  # sender (fed-b)
     b_pk, b_sk = generate_keypair()  # receiver (fed-a, this listener)

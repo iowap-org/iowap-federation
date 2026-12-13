@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from federation import paths as fed_paths
 from federation.config import NodeConfig, Recipient
 from federation.exchange import (
     ExchangeManager,
@@ -31,14 +32,11 @@ from federation.exchange import (
     namespaced,
     split_namespaced,
 )
+from federation.federation_node import FederationDaemon
 from federation.index import MetadataIndex
 from federation.listener import create_listener_app
-from federation.federation_node import FederationDaemon
-
 from tests.test_federation_node import register
 from tests.test_pairing_gate import GatedRelayClient, write_inbox_file
-
-from federation import paths as fed_paths
 
 
 @pytest.fixture

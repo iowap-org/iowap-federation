@@ -15,10 +15,9 @@ Covers (per the master-plan acceptance):
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -32,7 +31,6 @@ from federation.index import (
     partition_subdir,
 )
 from federation.lifecycle import MessageState
-
 
 # --------------------------------------------------------------------- #
 # Fixtures
@@ -276,7 +274,7 @@ def test_count_today_counts_messages_created_today(idx: MetadataIndex):
 
 def test_count_today_excludes_older_messages(idx: MetadataIndex):
     # insert a message with an old created_at
-    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     idx.insert("m-old", created_at=old)
     idx.insert("m-now")
     assert idx.count_today() == 1
@@ -342,7 +340,7 @@ def test_delete_removes_row(idx: MetadataIndex):
 # --------------------------------------------------------------------- #
 
 def test_prune_ttl_removes_old_processed_rows(idx: MetadataIndex):
-    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    old = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
     idx.insert("m-old-processed", created_at=old)
     idx.insert("m-old-processed-2", created_at=old)
     idx.insert("m-fresh-processed")
@@ -359,7 +357,7 @@ def test_prune_ttl_removes_old_processed_rows(idx: MetadataIndex):
 
 
 def test_prune_ttl_does_not_remove_unprocessed_old_rows(idx: MetadataIndex):
-    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    old = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
     idx.insert("m-old-unprocessed", created_at=old)
     # processed=0 so prune should leave it
     removed = idx.prune_ttl(3600)
@@ -368,7 +366,7 @@ def test_prune_ttl_does_not_remove_unprocessed_old_rows(idx: MetadataIndex):
 
 
 def test_prune_ttl_removes_old_terminal_rows(idx: MetadataIndex):
-    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    old = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
     idx.insert("m-old-failed", state=MessageState.FAILED, created_at=old)
     idx.insert("m-old-archived", state=MessageState.ARCHIVED, created_at=old)
     idx.insert("m-old-completed", state=MessageState.COMPLETED, created_at=old)

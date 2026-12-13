@@ -49,11 +49,12 @@ import logging
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-from federation.lifecycle import MessageState, TERMINAL_STATES
+from federation.lifecycle import TERMINAL_STATES, MessageState
 from federation.namespace import namespaced
 
 log = logging.getLogger("federation.index")
@@ -212,7 +213,7 @@ CREATE INDEX IF NOT EXISTS idx_results_remote_task_id
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _utcnow_iso() -> str:
@@ -360,10 +361,10 @@ class MetadataIndex:
             except Exception:  # noqa: BLE001
                 pass
 
-    def __enter__(self) -> "MetadataIndex":
+    def __enter__(self) -> MetadataIndex:
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     # ------------------------------------------------------------------ #
@@ -733,7 +734,7 @@ class MetadataIndex:
             return None
         try:
             envelope = json.loads(row["payload"]) if row["payload"] else {}
-        except (json.JSONDecodeError, TypeError):  # noqa: BLE001 — never 500 on a corrupt row
+        except (json.JSONDecodeError, TypeError):
             envelope = {}
         return {
             "message_id": row["message_id"],
@@ -1447,7 +1448,7 @@ class MetadataIndex:
         # created_at is ISO8601 with timezone; comparing lexicographically
         # against an ISO8601 cutoff is safe.
         cutoff_dt = datetime.fromtimestamp(
-            _utcnow().timestamp() - ttl_seconds, tz=timezone.utc
+            _utcnow().timestamp() - ttl_seconds, tz=UTC
         )
         cutoff = cutoff_dt.isoformat()
         terminal = [s.value for s in TERMINAL_STATES]

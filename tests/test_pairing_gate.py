@@ -42,9 +42,7 @@ from federation.pairing import (
     PairingManager,
     make_recipient_crypto_factory,
 )
-from federation.registry import TransportRegistry
 from tests.test_federation_node import FakeTransport, register
-
 
 # --------------------------------------------------------------------- #
 # Fakes + fixtures (mirroring test_federation_node.py conventions)
@@ -64,26 +62,25 @@ class GatedRelayClient:
         self.complete_calls: list[tuple] = []
         self._backoff = 0.0
 
-    def heartbeat(self, caps, in_flight, pairings=None):  # noqa: ANN001
+    def heartbeat(self, caps, in_flight, pairings=None):
         self.heartbeat_calls.append((caps, in_flight, pairings))
         return dict(self.hb_response)
 
-    def claim(self, capability):  # noqa: ANN001
+    def claim(self, capability):
         self.claim_calls.append(capability)
-        return None
 
-    def complete(self, task_id, stage_id, result):  # noqa: ANN001
+    def complete(self, task_id, stage_id, result):
         self.complete_calls.append((task_id, stage_id, result))
         return {"status": "ok"}
 
     def submit_simple_task(self, capability, payload, *, name="", priority=0,
-                           owner_node_id=None):  # noqa: ANN001
+                           owner_node_id=None):
         self.submit_calls.append(
             (capability, payload, name, priority, owner_node_id)
         )
         return {"task_id": f"local-{len(self.submit_calls)}"}
 
-    def get_task(self, task_id):  # noqa: ANN001
+    def get_task(self, task_id):
         return {"task_id": task_id, "stages": []}
 
     def maybe_refresh_token(self) -> None:
@@ -96,7 +93,7 @@ class GatedRelayClient:
 class LegacyRelayClient(GatedRelayClient):
     """Pre-T-113 client signature: heartbeat(caps, in_flight) only."""
 
-    def heartbeat(self, caps, in_flight):  # noqa: ANN001
+    def heartbeat(self, caps, in_flight):
         self.heartbeat_calls.append((caps, in_flight, None))
         return {"status": "ok"}
 

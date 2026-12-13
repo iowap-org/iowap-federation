@@ -36,9 +36,10 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 log = logging.getLogger("federation.fairuse")
 
@@ -68,7 +69,7 @@ _LIMIT_AXES = ("max_rate_per_min", "max_daily", "max_parallel")
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def day_window_key(now: datetime | None = None) -> str:

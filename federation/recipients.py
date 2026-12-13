@@ -27,7 +27,6 @@ from typing import Any
 
 import yaml
 
-from federation import paths as _paths
 from federation.config import Recipient, _node_yaml_path
 
 

@@ -19,8 +19,7 @@ These exercise the daemon / transport / listener / fairuse with a real
 from __future__ import annotations
 
 import json
-import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +38,6 @@ from federation.index import (
 from federation.lifecycle import MessageState, RetryPolicy
 from federation.listener import create_listener_app
 from federation.transports.http_transport import HttpTransport
-
 
 # --------------------------------------------------------------------- #
 # Shared fakes (mirror test_federation_node.py)
@@ -389,8 +387,8 @@ def test_sync_sweep_prunes_old_terminal_metadata(
     d._ttl_seconds = 0.0  # prune everything immediately
     idx.insert("m-failed", state=MessageState.FAILED, remote="fed-b")
     # bump created_at into the past by re-inserting with an old timestamp
-    from datetime import datetime, timedelta, timezone
-    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    from datetime import datetime, timedelta
+    old = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     idx.delete("m-failed")
     idx.insert("m-failed", state=MessageState.FAILED, remote="fed-b", created_at=old)
     d._archive_terminal("fed-b")
@@ -438,7 +436,7 @@ def test_fairuse_counter_store_backs_the_daily_cap(
     )
     # seed the budget store with 2 credits (as a prior forward run left it
     # — the local claim keeps the un-scoped legacy key: cluster "")
-    today = day_window_key(datetime.now(timezone.utc))
+    today = day_window_key(datetime.now(UTC))
     idx.bump_fairuse_window("", "image.gen", today)
     idx.bump_fairuse_window("", "image.gen", today)
     assert pol.daily_count == 2

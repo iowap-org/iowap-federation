@@ -31,7 +31,8 @@ from federation.crypto import (
     generate_keypair,
     public_key_fingerprint,
 )
-from federation.envelope import open as envelope_open, seal as envelope_seal
+from federation.envelope import open as envelope_open
+from federation.envelope import seal as envelope_seal
 from federation.exchange import EXCHANGE_TYPE, ExchangeManager
 from federation.federation_node import FederationDaemon
 from federation.index import MetadataIndex
@@ -43,7 +44,6 @@ from federation.pairing import (
 )
 from tests.test_federation_node import register
 from tests.test_pairing_gate import GatedRelayClient, write_inbox_file
-
 
 # --------------------------------------------------------------------- #
 # Fixtures + helpers (mirroring the pairing-gate test conventions)

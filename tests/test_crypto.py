@@ -19,17 +19,15 @@ test condition.
 from __future__ import annotations
 
 import base64
-import json
 import time
-from typing import Any
 
 import pytest
 
 from federation.crypto import (
+    NONCE_BYTES,
     Crypto,
     CryptoError,
     DecryptError,
-    NONCE_BYTES,
     NonceReuseError,
     ReplayCache,
     SizeError,
@@ -47,10 +45,9 @@ from federation.crypto import (
 from federation.envelope import (
     ENVELOPE_VERSION,
     build_plaintext_envelope,
-    open as envelope_open,
     seal,
 )
-
+from federation.envelope import open as envelope_open
 
 # --------------------------------------------------------------------- #
 # Fixtures
@@ -149,7 +146,7 @@ class TestRoundTrip:
 
     def test_unicode_payload_roundtrips(self, ab_crypto):
         send, recv = ab_crypto
-        data = "héllo wörld 🌍".encode("utf-8")
+        data = "héllo wörld 🌍".encode()
         assert recv.decrypt_from_wire(send.encrypt_to_wire(data)) == data
 
     def test_same_crypto_encrypts_and_decrypts(self, ab_keypair):

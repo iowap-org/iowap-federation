@@ -28,7 +28,6 @@ from federation.errors import TaskTooLargeForRoute
 from federation.federation_node import FederationDaemon, build_parser, main
 from federation.manifest import TransportManifest
 
-
 # --------------------------------------------------------------------- #
 # Fakes
 # --------------------------------------------------------------------- #
@@ -1322,9 +1321,10 @@ def test_main_no_recipients_returns_error(tmp_path, monkeypatch):
 
 def _stub_relay_client(monkeypatch):
     """Stub the node-framework relay client init path used by ``main()``."""
-    import federation.federation_node as mod
     import nodes.common.node_utils as nu
     import nodes.common.relay_client as rc_mod
+
+    import federation.federation_node as mod
 
     monkeypatch.setattr(nu, "load_meta", lambda: {"node_id": "fed-a-node"})
     monkeypatch.setattr(rc_mod, "_effective_config", lambda: {"heartbeat_interval": 30})
@@ -1371,7 +1371,6 @@ def test_main_builds_daemon_from_recipients_config(monkeypatch, tmp_path):
     assert [r.id for r in fed_cfg.recipients] == ["fed-b"]
     factory = captured["transport_factory"]
     # the factory builds the HTTP wrapper per registered transport name
-    from federation.manifest import TransportManifest
 
     t = factory(TransportManifest(name="http"))
     from federation.transports.http_transport import HttpTransport
@@ -1655,7 +1654,12 @@ def test_outbox_file_sealed_v1_for_legacy_paired_recipient(
     """A recipient without the v2 keys (pinned static key only) stays on
     the legacy v1 sealed channel — the file is sealed, with a nonce."""
     register(isolated_fs, "http")
-    from federation.crypto import Crypto, crypto_for_recipient, encode_public_key, generate_keypair
+    from federation.crypto import (
+        Crypto,
+        crypto_for_recipient,
+        encode_public_key,
+        generate_keypair,
+    )
 
     b_static_pk, b_static_sk = generate_keypair()
     local_sk = generate_keypair()[1]
@@ -1795,7 +1799,10 @@ def test_inbox_drain_dual_reads_v1_with_warning(
     the transition — with a dual-read warning (and gone under v2-only)."""
     import logging
 
-    from federation.crypto import Crypto, crypto_for_recipient, encode_public_key, generate_keypair
+    from federation.crypto import (
+        Crypto,
+        generate_keypair,
+    )
     from federation.envelope import build_plaintext_envelope, seal
 
     b_pk, b_sk = generate_keypair()

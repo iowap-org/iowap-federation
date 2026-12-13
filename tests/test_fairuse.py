@@ -18,15 +18,12 @@ registry enforces by default (``enforce=True``).
 
 from __future__ import annotations
 
-import json
 import logging
-import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from federation.index import MetadataIndex
 from federation.fairuse import (
     DEFAULT_MAX_DAILY,
     DEFAULT_MAX_PARALLEL,
@@ -35,9 +32,8 @@ from federation.fairuse import (
     FairUseRegistry,
     LimitQueue,
     day_window_key,
-    rate_window_key,
 )
-
+from federation.index import MetadataIndex
 
 # --------------------------------------------------------------------- #
 # Construction / validation
@@ -312,7 +308,7 @@ class TestRegistry:
 
 
 def utc(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> datetime:
-    return datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+    return datetime(year, month, day, hour, minute, tzinfo=UTC)
 
 
 class FixedClock:

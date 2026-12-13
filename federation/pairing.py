@@ -52,8 +52,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Callable
+from datetime import UTC
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import yaml
 from nacl.public import PrivateKey
@@ -848,6 +850,6 @@ def _write_node_yaml(cfg_path: Path, raw: dict[str, Any]) -> None:
 
 
 def _utcnow_iso() -> str:
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()

@@ -54,16 +54,16 @@ from nacl.bindings import (
     crypto_box_beforenm,
     crypto_secretstream_xchacha20poly1305_ABYTES,
     crypto_secretstream_xchacha20poly1305_HEADERBYTES,
-    crypto_secretstream_xchacha20poly1305_KEYBYTES,
-    crypto_secretstream_xchacha20poly1305_TAG_FINAL,
-    crypto_secretstream_xchacha20poly1305_TAG_MESSAGE,
     crypto_secretstream_xchacha20poly1305_init_pull,
     crypto_secretstream_xchacha20poly1305_init_push,
+    crypto_secretstream_xchacha20poly1305_KEYBYTES,
     crypto_secretstream_xchacha20poly1305_pull,
     crypto_secretstream_xchacha20poly1305_push,
     crypto_secretstream_xchacha20poly1305_state,
+    crypto_secretstream_xchacha20poly1305_TAG_FINAL,
+    crypto_secretstream_xchacha20poly1305_TAG_MESSAGE,
 )
-from nacl.public import PrivateKey, PublicKey, Box
+from nacl.public import Box, PrivateKey, PublicKey
 from nacl.signing import SigningKey, VerifyKey
 from nacl.utils import EncryptedMessage
 
@@ -294,7 +294,7 @@ def v2_open_bytes(blob: bytes, *, static_sk: bytes, ad: bytes) -> bytes:
             frame, data = data, b""
         try:
             chunk, tag = crypto_secretstream_xchacha20poly1305_pull(state, frame, ad)
-        except (nacl.exceptions.CryptoError, Exception) as e:  # noqa: BLE001 — frame MAC failure
+        except (nacl.exceptions.CryptoError, Exception) as e:
             raise DecryptError(f"v2 frame decrypt failed: {e}") from e
         out += chunk
         last_tag = tag

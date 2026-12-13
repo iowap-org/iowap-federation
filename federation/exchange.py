@@ -71,11 +71,11 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
-from federation.index import MetadataIndex
 from federation.fairuse import parse_grant
+from federation.index import MetadataIndex
 from federation.namespace import (  # noqa: F401 — the import path's namespacing surface (T-117)
     is_namespaced,
     namespaced,
@@ -291,4 +291,4 @@ class ExchangeManager:
 
 
 def _utcnow_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()

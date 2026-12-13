@@ -45,7 +45,6 @@ from federation.pairing import (
     make_recipient_crypto_factory,
 )
 
-
 # --------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------- #
@@ -486,7 +485,8 @@ def test_recipient_crypto_factory_prefers_v2_when_sign_keys_resolvable(
         static_sk=remote[1], sign_seed=remote_sign[1],
         remote_static_pk=local_pair[0], remote_sign_pk=crypto.local_sign_pk,
     )
-    from federation.envelope import open as envelope_open, seal as envelope_seal
+    from federation.envelope import open as envelope_open
+    from federation.envelope import seal as envelope_seal
 
     sealed = envelope_seal(crypto, {"message_id": "fx-1", "payload": {"x": 1}})
     inner, header = envelope_open(b_handle, sealed)

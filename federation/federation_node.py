@@ -60,24 +60,22 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 from federation.config import NodeConfig, Recipient, load_node_config
 from federation.crypto import Crypto, CryptoError, V2Crypto
 from federation.envelope import (
     RESULT_TYPE,
     _is_v2_envelope,
-    open as envelope_open,
-    seal as envelope_seal,
 )
+from federation.envelope import open as envelope_open
+from federation.envelope import seal as envelope_seal
 from federation.errors import TaskTooLargeForRoute
 from federation.exchange import EXCHANGE_TYPE, ExchangeManager
 from federation.fairuse import (
-    DEFAULT_QUEUE_CAPACITY,
-    DEFAULT_QUEUE_SECONDS,
     FairUse,
     FairUseRegistry,
     Grant,
@@ -87,9 +85,8 @@ from federation.fairuse import (
 from federation.index import (
     MetadataIndex,
     ensure_partition_dir,
-    partition_path as _partition_path,
 )
-from federation.namespace import namespaced, split_namespaced
+from federation.index import partition_path as _partition_path
 from federation.lifecycle import (
     Lifecycle,
     LifecycleRegistry,
@@ -100,13 +97,14 @@ from federation.lifecycle import (
     emit_event,
 )
 from federation.manifest import TransportManifest
+from federation.namespace import namespaced, split_namespaced
 from federation.pairing import (
     HANDSHAKE_TYPE,
-    PairingManager,
     RESPONSE_FIELD,
+    PairingManager,
 )
+from federation.paths import archive_dir as _archive_dir
 from federation.paths import (
-    archive_dir as _archive_dir,
     ensure_federation_dirs,
     federation_root,
     remote_dirs,
@@ -146,7 +144,7 @@ _SELF_REMOTE = "_self"
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _utcnow_str() -> str:
@@ -265,11 +263,11 @@ class FederationDaemon:
         intervals: dict[str, float] | None = None,
         fairuse_registry: FairUseRegistry | None = None,
         retry_policy: RetryPolicy | None = None,
-        index: "MetadataIndex | None" = None,
+        index: MetadataIndex | None = None,
         registry: TransportRegistry | None = None,     # T-109 transport registry
-        pairing: "PairingManager | None" = None,       # T-113 pairing gate
-        exchange: "ExchangeManager | None" = None,     # T-114 capability exchange
-        result_store: "MetadataIndex | None" = None,   # T-249 async return leg
+        pairing: PairingManager | None = None,       # T-113 pairing gate
+        exchange: ExchangeManager | None = None,     # T-114 capability exchange
+        result_store: MetadataIndex | None = None,   # T-249 async return leg
     ) -> None:
         self.client = client
         self.cfg = cfg
@@ -387,7 +385,7 @@ class FederationDaemon:
         # registered transport, lazily built on the first sync cycle).
         self._transports: dict[str, TransportLike] = {}
         # Per-recipient Crypto (T-101), built lazily alongside transports.
-        self._cryptos: "dict[str, Crypto | V2Crypto | None]" = {}
+        self._cryptos: dict[str, Crypto | V2Crypto | None] = {}
 
         # T-114: per-recipient exchange due times (``time.monotonic``) — a
         # recipient is sent at most one exchange per interval; only a
@@ -715,7 +713,7 @@ class FederationDaemon:
         if crypto is not None:
             try:
                 writable = envelope_seal(crypto, envelope, route=route)
-            except Exception as exc:  # noqa: BLE001 — never fall back to plaintext
+            except Exception as exc:
                 log.error(
                     "result seal failed for %s (route %s, recipient %s): %s "
                     "— refusing to write it in plaintext",
@@ -887,7 +885,7 @@ class FederationDaemon:
         if crypto is not None:
             try:
                 writable = envelope_seal(crypto, envelope, route=route)
-            except Exception as exc:  # noqa: BLE001 — never fall back to plaintext
+            except Exception as exc:
                 log.error(
                     "envelope seal failed for %s (route %s, recipient %s): %s "
                     "— refusing to write it in plaintext",
@@ -1091,13 +1089,13 @@ class FederationDaemon:
         if stage_id:
             self._forward_policy_by_stage.pop(stage_id, None)
 
-    def _catalog_index(self) -> "MetadataIndex | None":
+    def _catalog_index(self) -> MetadataIndex | None:
         """The node-level catalog store (the T-114 exchange mirror)."""
         return self.exchange.index if self.exchange is not None else None
 
     def _claim_grant_view(
         self, capability: str
-    ) -> tuple[str, str, "Grant | None", bool]:
+    ) -> tuple[str, str, Grant | None, bool]:
         """Resolve the grant view of a claimed capability name.
 
         Returns ``(key_cluster, capability_key, grant, granted)``:
@@ -1144,7 +1142,7 @@ class FederationDaemon:
             return cluster, raw, grant, False
         return cluster, raw, grant, True
 
-    def _local_grant(self, capability: str) -> "Grant | None":
+    def _local_grant(self, capability: str) -> Grant | None:
         """Our own offer entry's grant for ``capability`` (the mirror side).
 
         The limits + target cluster are fields of the capability
@@ -1796,7 +1794,7 @@ class FederationDaemon:
             if recipient.id not in self._cryptos and self.crypto_factory is not None:
                 try:
                     self._cryptos[recipient.id] = self.crypto_factory(recipient)
-                except Exception as exc:  # noqa: BLE001
+                except Exception:  # noqa: BLE001
                     self._cryptos[recipient.id] = None
             for route in recipient.routes:
                 try:
@@ -2799,7 +2797,7 @@ class FederationDaemon:
                 caps.append(name)
         return caps
 
-    def _ensure_recipient_crypto(self, recipient: Recipient) -> "Crypto | V2Crypto | None":
+    def _ensure_recipient_crypto(self, recipient: Recipient) -> Crypto | V2Crypto | None:
         """Resolve (and cache) the recipient crypto for the sealed channel.
 
         Mirrors ``_get_transport``'s wiring: the factory result is cached in

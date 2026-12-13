@@ -83,19 +83,19 @@ class HttpTransport(Transport):
         # resolves endpoint + token per outbox file from its route.
         # Since T-111 the wrapper carries NO crypto: the envelope is
         # sealed at the Outbox write point (M2) and moved opaquely here.
-        self.route_config: "dict[str, tuple[str, str]] | None" = None
-        self._routed_clients: "dict[str, httpx.Client]" = {}
+        self.route_config: dict[str, tuple[str, str]] | None = None
+        self._routed_clients: dict[str, httpx.Client] = {}
         # Optional explicit archive directory for outbox files after
         # acceptance (wired by the daemon: ``<root>/archive/<transport>``).
         # Default (None) keeps the legacy ``outbox_dir.parent / "archive"``.
-        self.archive_dir: "Path | None" = None
+        self.archive_dir: Path | None = None
         # Lifecycle (T-102). Optional registry + retry policy.
         self.registry: LifecycleRegistry | None = None
         self.retry_policy: RetryPolicy = RetryPolicy()
         # T-103 metadata index. When wired (by the daemon), the transport
         # mirrors state transitions into it on every ACK outcome. Optional
         # — the transport works without it (pre-T-103 behaviour).
-        self.index: "MetadataIndex | None" = None
+        self.index: MetadataIndex | None = None
         # SenderACK ledger is created lazily per sync_outbox call (needs
         # the outbox/ + archive/ dirs). Kept on the instance for status.
         self.sender_ack: SenderAck | None = None
