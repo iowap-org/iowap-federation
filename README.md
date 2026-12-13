@@ -6,15 +6,11 @@ A specialized IOWAP node that lets one relay use another relay's capabilities
 without the relays ever knowing each other exist. Built on the Inbox/Outbox
 message pattern with message-layer end-to-end encryption.
 
-> **Status:** V1 forward path implemented; sync return implemented; async
-> return leg open (canonical string — keep verbatim across repos; detail:
-> "Implementation status" below and in the umbrella board). Not yet wired
-> end-to-end: enforcement of E2EE across all peers; dashboard-driven
-> subscription management lives on the server board (successor of T-098).
-> The **asynchronous result return leg** (results traveling as their own
-> message over the same sealed channel; the real `GET /fed/v1/results/{id}`
-> polling endpoint) is implemented since T-249. See
-> [docs/federation.md](docs/federation.md) → "Implementation status".
+> **Status:** V1 implemented — forward path, pairing-gated handshake, envelope v2 (secretstream hybrid), sync and async result returns, grants and bilateral fair-use (canonical
+> string — keep verbatim across repos). The whole V1 set is wired
+> end-to-end on this branch; Pending: rollout decision (envelope_v2_only cut-over) and key management (rotation/compromise handling). Dashboard-driven subscription
+> management lives on the server board (T-241–T-244, implemented there).
+> See [docs/federation.md](docs/federation.md) → "Implementation status".
 
 ## What it does
 

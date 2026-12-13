@@ -3,11 +3,10 @@
 > **Concept source of truth:** [iowap-docs → federation/concept.md](https://github.com/iowap-org/iowap-docs/blob/main/federation/concept.md)
 > (readable live at any relay: `/relay/v2/docs/federation-concept`).
 >
-> **Implementation status (canonical: "V1 forward path implemented; sync
-> return implemented; async return leg open"):** the V1 forward path and the
-> durable sync return are implemented in this
-> repo (`federation/` package, test suite in
+> **Implementation status (canonical: "V1 implemented — forward path, pairing-gated handshake, envelope v2 (secretstream hybrid), sync and async result returns, grants and bilateral fair-use"):** the V1 set is
+> implemented in this repo (`federation/` package, test suite in
 > `tests/`); the section-by-section status table lives further below.
+> Pending: rollout decision (envelope_v2_only cut-over) and key management (rotation/compromise handling).
 > Framework-internal APIs for developing against the node framework:
 > [framework-ref.md](framework-ref.md).
 
