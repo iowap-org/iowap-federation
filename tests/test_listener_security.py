@@ -14,6 +14,7 @@ Findings and their anchors:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -639,4 +640,104 @@ def test_persistent_replay_guard_release_frees_the_slot(tmp_path):
     assert guard.check_and_add("m-1") is False
     guard.release("m-1")
     assert guard.check_and_add("m-1") is True
+
+
+# ---------------------------------------------------------------------------
+# F6 — write-failure rollback: release the replay slot + 503 Retry-After
+# ---------------------------------------------------------------------------
+def test_f6_write_failure_releases_replay_slot_and_503(tmp_path, monkeypatch):
+    """A failing inbox write must NOT leak its replay slot: the response is
+    503 (Retry-After), and writing the SAME message again after the disk
+    is repaired gets a fresh guard check (202) — never a wrong 409."""
+    from federation import listener as listener_mod
+    from federation.lifecycle import ReplayGuard
+
+    real_write = listener_mod.atomic_write_bytes
+    guard = ReplayGuard()
+    inbox = tmp_path / "inbox"
+    app = create_listener_app(
+        _plain_config(), inbox_dir=inbox, replay_guard=guard
+    )
+    tc = TestClient(app)
+    envelope = {"message_id": "rb-1", "type": "task", "payload": {}}
+
+    def _boom(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(listener_mod, "atomic_write_bytes", _boom)
+    r1 = tc.post("/fed/v1/inbox", json=envelope, headers=AUTH)
+    assert r1.status_code == 503, r1.status_code
+    assert r1.headers.get("Retry-After") == "5"
+    assert not (inbox / "rb-1.json").exists()
+    # the handler released the guard slot for the rolled-back id
+    assert "rb-1" not in guard
+
+    # repair the "disk" and retry: the same id enters cleanly (202)
+    monkeypatch.setattr(listener_mod, "atomic_write_bytes", real_write)
+    r2 = tc.post("/fed/v1/inbox", json=envelope, headers=AUTH)
+    assert r2.status_code == 202, r2.json()
+
+
+# ---------------------------------------------------------------------------
+# F5 — request body cap: Content-Length precheck + chunked read with a hard
+# ceiling (64 MiB default, param for tests)
+# ---------------------------------------------------------------------------
+def test_f5_inbox_body_over_max_is_413(tmp_path):
+    """A body past the configured ceiling is refused with 413 before any
+    parse — nothing written, no replay slot consumed."""
+    inbox = tmp_path / "inbox"
+    app = create_listener_app(
+        _plain_config(), inbox_dir=inbox, max_body_bytes=128
+    )
+    tc = TestClient(app)
+    fat_json = json.dumps(  # a valid-looking envelope, 300+ bytes
+        {"message_id": "fat-1", "type": "task", "payload": {"x": "y" * 300}}
+    ).encode()
+    assert len(fat_json) > 128
+    r = tc.post("/fed/v1/inbox", content=fat_json, headers=AUTH)
+    assert r.status_code == 413, r.status_code
+    assert list(inbox.glob("*.json")) == []
+
+
+def test_f5_ack_body_over_max_is_413(tmp_path):
+    inbox = tmp_path / "inbox"
+    app = create_listener_app(
+        _plain_config(), inbox_dir=inbox, max_body_bytes=32
+    )
+    tc = TestClient(app)
+    fat = json.dumps({"message_id": "a" * 64, "status": "accepted"}).encode()
+    r = tc.post("/fed/v1/ack", content=fat, headers=AUTH)
+    assert r.status_code == 413
+
+
+def test_f5_content_length_precheck_fires_before_reading(tmp_path):
+    """Content-Length over the cap → 413 even with a tiny body (the stream
+    is never consumed)."""
+    inbox = tmp_path / "inbox"
+    app = create_listener_app(
+        _plain_config(), inbox_dir=inbox, max_body_bytes=16
+    )
+    tc = TestClient(app)
+    r = tc.post(
+        "/fed/v1/inbox",
+        content=b'{"message_id":"ok","type":"task"}',
+        headers={**AUTH, "Content-Length": str(1 << 30)},
+    )
+    assert r.status_code == 413
+    assert list(inbox.glob("*.json")) == []
+
+
+def test_f5_bodies_inside_the_cap_pass(tmp_path):
+    inbox = tmp_path / "inbox"
+    app = create_listener_app(
+        _plain_config(), inbox_dir=inbox, max_body_bytes=4096
+    )
+    tc = TestClient(app)
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "ok-1", "type": "task", "payload": {}},
+        headers=AUTH,
+    )
+    assert r.status_code == 202
+    assert (inbox / "ok-1.json").exists()
 

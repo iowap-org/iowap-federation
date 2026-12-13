@@ -97,6 +97,12 @@ _MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 # the *oldest* backlog files: a bounded, rotating inbox.
 INBOX_MAX_FILES = 1000
 
+# F5 (security review 2026-12-13): the hard ceiling of a request body. An
+# authenticated peer could previously drive the process to buffer an
+# arbitrarily large POST — Content-Length is prechecked and the read is
+# chunked with the cap enforced mid-stream (413 on the first excess byte).
+MAX_BODY_BYTES = 64 * 1024 * 1024
+
 # F3 (security review 2026-12-13): bearer tokens carry a PEER attribution —
 # the accepted tokens map to the cluster they belong to so results/ack and
 # the pin check can scoping-check instead of trusting the shared channel.
@@ -329,6 +335,7 @@ def create_listener_app(
     envelope_v2_only: bool | None = None,
     result_store: MetadataIndex | None = None,
     db_path: Path | str | None = None,
+    max_body_bytes: int | None = None,
 ) -> FastAPI:
     """Build the FedNode listener FastAPI app.
 
@@ -433,6 +440,11 @@ def create_listener_app(
         "max_message_age_s": float(config.max_message_age_seconds),
         # F4: the inbox shed grace (config inbox_shed_grace_seconds).
         "inbox_shed_grace_s": float(config.inbox_shed_grace_seconds),
+        # F5: the hard request-body ceiling (Content-Length precheck +
+        # chunked read; 64 MiB default).
+        "fed_max_body_bytes": int(
+            max_body_bytes if max_body_bytes is not None else MAX_BODY_BYTES
+        ),
         "receiver_ack": ack_ledger,
         # T-103 metadata index (optional). When wired, every accepted inbox
         # POST inserts a metadata row (receiver side) + is marked processed.
@@ -469,6 +481,48 @@ def create_listener_app(
         if peer in (None, _LISTENER_PEER_ID, _LEGACY_PEER_ID):
             return None
         return peer
+
+    async def _read_body_capped(request: Request) -> bytes:
+        """F5: the request body under a hard ceiling.
+
+        The Content-Length header is prechecked (413 before a byte is read
+        — an attacker's claimed size is free), then the body is read
+        chunk-by-chunk with the ceiling enforced mid-stream: a reader never
+        buffers more than ``state["fed_max_body_bytes"]``.
+        """
+        cap = int(state["fed_max_body_bytes"])
+        length = request.headers.get("content-length")
+        if length:
+            try:
+                declared = int(length)
+            except ValueError:
+                declared = -1
+            if declared > cap:
+                log.warning(
+                    "BODY_TOO_LARGE declared=%d cap=%d — refused before read",
+                    declared, cap,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail=(
+                        f"request body too large: declared {declared} bytes "
+                        f"(limit {cap})"
+                    ),
+                )
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > cap:
+                log.warning("BODY_TOO_LARGE streamed=%d cap=%d", size, cap)
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail=(
+                        f"request body too large (limit {cap} bytes)"
+                    ),
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     def _extract_envelope(
         body: bytes,
@@ -601,7 +655,8 @@ def create_listener_app(
         # F3: resolve the authenticated peer BEFORE any side effects — the
         # index attribution and the identity checks rely on it.
         peer = _auth_peer(authorization)
-        body = await request.body()
+        # F5: the body under the hard ceiling (413 before any parse).
+        body = await _read_body_capped(request)
         if not body:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -747,7 +802,23 @@ def create_listener_app(
             )
             raise
         payload_bytes = json.dumps(envelope, sort_keys=True).encode("utf-8")
-        atomic_write_bytes(dest, payload_bytes)
+        # F6: a failed write rolls back the replay slot — the message was
+        # never stored, so a retry must re-enter cleanly (never a wrong
+        # 409 replay); the caller backs off with 503 Retry-After.
+        try:
+            atomic_write_bytes(dest, payload_bytes)
+        except Exception as exc:
+            released = state["replay_guard"].release(message_id)
+            log.error(
+                "INBOX_WRITE_FAILED message_id=%s (%s) — replay slot "
+                "released=%s; the sender must retry (503)",
+                message_id, exc, released,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="inbox write failed — retry the message",
+                headers={"Retry-After": "5"},
+            ) from exc
         # F-04 groundwork: bound the durable backlog after every accepted
         # write — F4 moved the rotation before the write (a fresh backlog
         # refuses the POST, an aged one is shed); this after-call is the
@@ -874,14 +945,18 @@ def create_listener_app(
                 "for this token); ack accepted unscoped"
             )
         try:
-            body = await request.json()
+            body = await _read_body_capped(request)
+        except HTTPException:
+            raise
+        try:
+            parsed = json.loads(body)
         except json.JSONDecodeError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"invalid JSON: {e.msg}",
             ) from e
         try:
-            message_id, ack_status = parse_ack_body(body)
+            message_id, ack_status = parse_ack_body(parsed)
         except ValueError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
