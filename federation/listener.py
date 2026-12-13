@@ -43,6 +43,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -337,6 +338,7 @@ def create_listener_app(
     result_store: MetadataIndex | None = None,
     db_path: Path | str | None = None,
     max_body_bytes: int | None = None,
+    crypto_refresh: Callable[[], dict[str, Any]] | None = None,
 ) -> FastAPI:
     """Build the FedNode listener FastAPI app.
 
@@ -477,8 +479,68 @@ def create_listener_app(
         # T-249: the results store of the async return leg — the endpoint
         # serves persisted results from it (node-level state.db in prod).
         "result_store": result_store,
+        # E2 (Copilot-Runde 2): the receiver handles are a BOOT SNAPSHOT —
+        # a pairing approved after the boot never appears in it. The
+        # daemon entry point wires the factory that rebuilds the map from
+        # the pairing store; ``_extract_envelope`` rechecks on a handle
+        # miss (per lookup: the SELECT is cheap, and the alternative — a
+        # 30-s recheck tick — would keep a freshly approved sender waiting
+        # for the whole interval).
+        "crypto_refresh": crypto_refresh,
     }
     app.state.fed = state
+
+    def _refresh_crypto_handles() -> None:
+        """E2: re-check the pairing store for newly approved pairs.
+
+        Rebuilds the handle map via the wired factory (the daemon entry
+        point's ``make_listener_crypto_handles`` closure), then swaps it
+        in atomically — only when it actually differs from the snapshot
+        (an approval without a new handle keeps the snapshot). The
+        factory is read-only (store SELECT + key decode), so a benign
+        concurrent rebuild is the worst case.
+        """
+        factory = state.get("crypto_refresh")
+        if not callable(factory):
+            return
+        try:
+            fresh = factory() or {}
+        except Exception as exc:  # noqa: BLE001 — a broken store must not kill the POST
+            log.warning("listener crypto-handle refresh failed: %s", exc)
+            return
+        if not isinstance(fresh, dict):
+            return
+        if fresh != state["crypto"]:
+            state["crypto"] = fresh
+            log.info(
+                "LISTENER_HANDLES_REFRESHED count=%d — a pairing attached "
+                "after the boot snapshot is now served",
+                len(fresh),
+            )
+
+    def _resolve_handle_for(
+        raw: dict[str, Any],
+    ) -> "Crypto | V2Crypto | None":
+        """Resolve the receiver handle for an inbox body (E2 refresh leg).
+
+        The snapshot lookup by the clear ``sender_fp`` (v2: the wire's
+        routing field); on a miss the pairing store is rechecked once —
+        a pairing approved AFTER the boot is served on the next POST,
+        without a listener restart.
+        """
+        box: Crypto | V2Crypto | dict[str, Any] | None = state["crypto"]
+        if isinstance(box, dict):
+            box = box.get(str(raw.get("sender_fp") or ""))
+            if box is not None:
+                return box
+            # a stamped map that does not contain the sender is a miss
+            # exactly like the None case — both recheck.
+        if _is_v2_envelope(raw):
+            _refresh_crypto_handles()
+            box = state["crypto"]
+            if isinstance(box, dict):
+                return box.get(str(raw.get("sender_fp") or ""))
+        return box
 
     def _match_accepted_token(tok: str) -> str | None:
         """F3/F10: constant-time token lookup over the accepted map.
@@ -605,6 +667,11 @@ def create_listener_app(
             # handle (one per attached pairing).
             fp = str(raw.get("sender_fp") or "")
             crypto_box = crypto_box.get(fp)
+        # E2 (Copilot-Runde 2): the receiver handles are a BOOT SNAPSHOT —
+        # on a v2 miss the pairing store is rechecked once, so a pairing
+        # approved AFTER the boot is served on the next POST (no restart).
+        if _is_v2_envelope(raw) and crypto_box is None:
+            crypto_box = _resolve_handle_for(raw)
         # (the v2/v1/plain branches below run on the parsed ``raw``)
         if _is_v2_envelope(raw):
             if not isinstance(crypto_box, V2Crypto):
@@ -1119,4 +1186,11 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
         # state.db — dedupe survives a listener restart.
         db_path=node_state_db_path(),
         crypto=handles or None,
+        # E2 (Copilot-Runde 2): the receiver handles above are a boot
+        # snapshot — wire the SAME factory the snapshot used, so a pairing
+        # approved after the boot is rebuilt on a handle miss (the POST
+        # path rechecks once) instead of failing until the next restart.
+        crypto_refresh=lambda: make_listener_crypto_handles(
+            pairing, local_sk=identity_sk, sign_seed=signing_seed
+        ),
     )
