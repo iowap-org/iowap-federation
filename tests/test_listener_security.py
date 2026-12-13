@@ -1090,10 +1090,18 @@ def test_b3_daemon_entry_boots_and_decrypts_sealed_v2(
     signing_seed = decode_public_key(raw_cfg["federation"]["crypto"]["signing_seed"])
 
     index = MetadataIndex(node_state_db_path())
+    # Copilot round 2 (A1): the REAL row shape a handshake leaves behind —
+    # ``fingerprint`` is the X25519 STATIC fingerprint (the hello's identity
+    # claim), ``sign_fingerprint`` the Ed25519 verify-key fingerprint. The
+    # old upsert wrote fingerprint=sign_fp, which hid the A1 bug (the
+    # receiver-handle map keyed by the static fingerprint would 400 every
+    # genuine v2 message). Decrypt must STILL work.
+    from federation.crypto import public_key_fingerprint as _pk_fp
+
     index.upsert_pairing(
         transport="http",
         cluster_id="fed-a",
-        fingerprint=tx["sign_fp"],
+        fingerprint=_pk_fp(tx["static_pk"]),
         state="attached",
         route="http~https://fed-a:8791",
         key_offer=tx["static_pk_b64"],

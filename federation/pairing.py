@@ -786,6 +786,15 @@ def make_listener_crypto_handles(
 
     Returns ``{sender_fingerprint: V2Crypto}`` (empty when no attached
     pairing exists).
+
+    Copilot review 2026-12-13, round 2 (A1): the map is keyed by the
+    SENDER's Ed25519 *signing* fingerprint — the v2 wire's clear
+    ``sender_fp`` names the signing key, not the X25519 static identity
+    (whose fingerprint is the pairing row's ``fingerprint`` column). The
+    pinned ``sign_fingerprint`` is the source; a legacy row without one
+    (but with a readable stored sign offer) decodes it; a row without
+    ANY sign material is sign-unpinned → no v2 handle, warned (a static
+    handle would never match the wire and 400 every genuine message).
     """
     from federation.crypto import V2Crypto
 
@@ -797,10 +806,29 @@ def make_listener_crypto_handles(
     except Exception:  # noqa: BLE001 — a broken store must not kill the boot
         return handles
     for row in rows:
-        fp = str(row.get("fingerprint") or "")
         cid = str(row.get("cluster_id") or "")
-        if not fp or not cid:
+        if not cid:
             continue
+        # A1 (Copilot review round 2): key by the SENDER's SIGNING
+        # fingerprint — the v2 wire's clear ``sender_fp``. The pinned
+        # sign_fingerprint column is the source; a legacy row without it
+        # falls back to the stored sign offer; neither means sign-unpinned.
+        fp = str(row.get("sign_fingerprint") or "")
+        if not fp:
+            stored_offer = str(row.get("sign_public_key") or "")
+            if stored_offer:
+                try:
+                    fp = public_key_fingerprint(decode_public_key(stored_offer))
+                except (CryptoError, ValueError):
+                    fp = ""
+            if not fp:
+                log.warning(
+                    "PAIRING_SIGN_UNPINNED cluster=%s — attached pairing "
+                    "without a sign fingerprint; no v2 receiver handle "
+                    "(a static-keyed handle would never match the wire)",
+                    cid,
+                )
+                continue
         static_pk = pairing.pinned_key(cid)
         sign_pk = pairing.pinned_sign_key(cid)
         if static_pk is None or sign_pk is None:
