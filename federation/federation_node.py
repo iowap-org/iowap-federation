@@ -7,7 +7,13 @@ transports.
 Architecture (threads, mirrors ``nodes.common.node_daemon``)::
 
     Thread 1: Heartbeat  — heartbeats ``federation`` + the approved forward
-              capabilities to the local relay (``RelayClient``).
+              capabilities to the local relay (``RelayClient``), plus the
+              T-113 pairing mirror (``pairings``) and the T-251/T-244
+              fed-external mirror (``fed_external`` → the relay's
+              ``fed_external_clusters``) with the T-243 ``fed_limits`` /
+              ``fed_target_cluster`` grant declaration on the caps rows; the
+              response's ``fed_limits`` echo (T-243d) lands in the fair-use
+              enforcement path (T-120 drift detection).
     Thread 2: Claim loop — claims stages for the approved forward caps; on
               claim, resolves the recipient + route and writes a forward
               envelope into the route's transport outbox.
@@ -125,6 +131,14 @@ _SHUTDOWN_GRACE = 5.0          # join timeout per thread
 # The synthetic capability this FedNode advertises to its local relay.
 FEDERATION_CAP = "federation"
 
+# T-251: the heartbeat mirror-field names. ``FED_EXTERNAL_FIELD`` is the
+# sender kwarg (the T-244 mirror the relay stores in ``fed_external_clusters``,
+# replace-mode like ``forward_slots``); ``FED_LIMITS_FIELD`` is the response
+# field carrying the limit set the FedNode must enforce + its set hash
+# (T-243d, T-120 drift detection).
+FED_EXTERNAL_FIELD = "fed_external"
+FED_LIMITS_FIELD = "fed_limits"
+
 # Not a remote recipient: the name of the remote connection the listener
 # writes to. Every HTTP-received ``POST /fed/v1/inbox`` message lands in
 # ``federation/_self/inbox/`` and the inbox thread drains it back (F-01).
@@ -180,6 +194,7 @@ class RelayClientLike(Protocol):
         caps: list[dict[str, Any]],
         in_flight: dict[str, int],
         pairings: list[dict[str, Any]] | None = ...,
+        fed_external: list[dict[str, Any]] | None = ...,
     ) -> dict[str, Any]: ...
 
     def claim(self, capability: str) -> dict[str, Any] | None: ...
@@ -392,6 +407,16 @@ class FederationDaemon:
         self._result_store = result_store if result_store is not None else index
         self.results_persisted = 0
         self.results_sent = 0
+
+        # T-251: the tail-heartbeat mirror fields. ``fed_external`` rides
+        # every beat when the capability exchange is wired (replace-mode
+        # semantics, like ``forward_slots``); the response's fed-limit set
+        # (T-243d) is applied to the fair-use registry with T-120 drift
+        # detection keyed on the server's ``set_hash``.
+        self.fed_external_mirrored = 0
+        self.fed_limits_applied = 0
+        self.fed_limits_drifts = 0
+        self._fed_limits_hash: str | None = None
 
         # Observability counters (status file / smoke test).
         self.tasks_forwarded = 0
@@ -1940,6 +1965,15 @@ class FederationDaemon:
                 "received": self.exchanges_received,
                 "duplicates": self.exchanges_deduped,
             },
+            # T-251: the tail-heartbeat mirror observability (fed series).
+            "fed_external": {
+                "sent": self.fed_external_mirrored,
+            },
+            "fed_limits": {
+                "applied": self.fed_limits_applied,
+                "drifts": self.fed_limits_drifts,
+                "applied_hash": self._fed_limits_hash,
+            },
             "pending_replies": sum(
                 len(v) for v in self._forwarded_stages.values()
             ),
@@ -2008,10 +2042,20 @@ class FederationDaemon:
         """One heartbeat iteration (tests drive it directly).
 
         Sends capabilities + the in-flight map, **plus the pairing mirror**
-        (T-113): pending pairing requests travel as the ``pairings`` field.
+        (T-113): pending pairing requests travel as the ``pairings`` field,
+        **plus the fed-external mirror** (T-251): the mirrored remote
+        capability catalog (grouped per cluster, verbatim) travels as the
+        ``fed_external`` field whenever the capability exchange is wired —
+        replace-mode semantics, like ``forward_slots``. The caps rows carry
+        the T-243 fed-field declaration (``fed_limits`` /
+        ``fed_target_cluster``) of our own grant-bearing offers.
+
         The response is consumed for ``pairing_decisions`` — an approved
         decision makes the daemon pin the keys (inside the pairing manager)
-        and invalidate the recipient crypto caches.
+        and invalidate the recipient crypto caches — and for the
+        ``fed_limits`` echo (T-243d): the relay-confirmed limit set lands in
+        the fair-use enforcement path, a changed set hash is the T-120
+        limit-drift signal.
         """
         caps = [{"name": FEDERATION_CAP, "claimable": True}] + [
             {"name": c, "claimable": True} for c in self.forward_caps
@@ -2026,6 +2070,9 @@ class FederationDaemon:
             if entry["name"] not in reported:
                 caps.append(entry)
                 reported.add(entry["name"])
+        # T-243: the grant declaration rides the reported capability rows
+        # (flat dict fields — additional keys need no schema rework).
+        caps = self._declare_grant_caps(caps)
         error: str | None = None
         try:
             self.client.maybe_refresh_token()
@@ -2033,10 +2080,12 @@ class FederationDaemon:
             pairings = (
                 self.pairing.mirror_requests() if self.pairing is not None else []
             )
-            hb = self._heartbeat_call(caps, inflight, pairings)
+            fed_external = self._fed_external_mirror()
+            hb = self._heartbeat_call(caps, inflight, pairings, fed_external)
             self.last_heartbeat_status = str(hb.get("status", "ok"))
             log.info("heartbeat %s", self.last_heartbeat_status)
             self._apply_pairing_decisions(hb)
+            self._apply_fed_limits(hb)
         except Exception as exc:  # noqa: BLE001 — daemon must survive
             error = str(exc)
             log.error("heartbeat error: %s", exc)
@@ -2047,24 +2096,64 @@ class FederationDaemon:
         caps: list[dict[str, Any]],
         in_flight: dict[str, int],
         pairings: list[dict[str, Any]],
+        fed_external: list[dict[str, Any]] | None,
     ) -> dict[str, Any]:
-        """Call the relay client's heartbeat, with the pairing mirror.
+        """Call the relay client's heartbeat, with the mirror fields.
 
-        The mirror rides an optional ``pairings`` kwarg (T-113 contract, to
-        be consumed by the server's T-242/T-244). A client without that
-        kwarg (pre-T-113 signature) still heartbeats: the mirror is dropped
-        and the next cycle retries. Nothing key-shaped ever leaves the node.
+        The mirror fields ride optional kwargs (the T-113 ``pairings`` and
+        the T-251 ``fed_external`` contracts, consumed by the server's
+        T-242/T-244). Signature-adaptive, like ``pairings[]``: a client
+        without a kwarg keeps heartbeating — the mirror is dropped and the
+        next cycle retries. The ladder drops the newest contract first
+        (``fed_external``), then the ``pairings`` mirror. Nothing
+        key-shaped ever leaves the node through either field.
         """
-        if not pairings:
+        kwargs: dict[str, Any] = {}
+        if pairings:
+            kwargs["pairings"] = pairings
+        if fed_external is not None:
+            kwargs[FED_EXTERNAL_FIELD] = fed_external
+        if not kwargs:
             return self.client.heartbeat(caps, in_flight)
         try:
-            return self.client.heartbeat(caps, in_flight, pairings=pairings)
+            hb = self.client.heartbeat(caps, in_flight, **kwargs)
+            if FED_EXTERNAL_FIELD in kwargs:
+                self.fed_external_mirrored += 1
+            return hb
         except TypeError:
             log.debug(
-                "relay client pre-T-113 heartbeat signature — pairing "
-                "mirror dropped (%d request(s) stayed pending)", len(pairings),
+                "relay client rejected the full mirror kwargs (%s) — "
+                "stepping the adaptive ladder down",
+                sorted(kwargs),
             )
-            return self.client.heartbeat(caps, in_flight)
+        # Step 2: the T-113 pairing mirror alone (its contract predates the
+        # T-244 mirror).
+        if "pairings" in kwargs:
+            try:
+                return self.client.heartbeat(
+                    caps, in_flight, pairings=kwargs["pairings"]
+                )
+            except TypeError:
+                log.debug(
+                    "relay client pre-T-113 heartbeat signature — pairing "
+                    "mirror dropped (%d request(s) stayed pending)",
+                    len(pairings),
+                )
+        # Step 3: the T-251 fed mirror alone.
+        if FED_EXTERNAL_FIELD in kwargs:
+            try:
+                hb = self.client.heartbeat(
+                    caps, in_flight, **{FED_EXTERNAL_FIELD: kwargs[FED_EXTERNAL_FIELD]}
+                )
+                self.fed_external_mirrored += 1
+                return hb
+            except TypeError:
+                log.debug(
+                    "relay client pre-T-244 heartbeat signature — fed_external "
+                    "mirror dropped (%d entries)",
+                    len(fed_external or []),
+                )
+        return self.client.heartbeat(caps, in_flight)
 
     def _apply_pairing_decisions(self, hb: Any) -> None:
         """Consume ``pairing_decisions`` from the heartbeat response (T-113).
@@ -2120,6 +2209,256 @@ class FederationDaemon:
                     tp.close()
                 except Exception:  # noqa: BLE001
                     pass
+
+    # ------------------------------------------------------------------ #
+    # T-251: the tail-heartbeat mirror fields (fed_external[] + the
+    # fed-limit set round-trip)
+    # ------------------------------------------------------------------ #
+
+    def _fed_external_mirror(self) -> list[dict[str, Any]] | None:
+        """The external-cluster mirror for the heartbeat (T-244 sender side).
+
+        Source is the capability exchange's mirrored catalog:
+        :meth:`~federation.index.MetadataIndex.remote_offers` and
+        :meth:`~federation.index.MetadataIndex.remote_subscriptions`
+        (``cluster_id=None`` — every cluster), each row mapped verbatim
+        ({cluster_id, capability, offer|subscription, updated_at} — the W3
+        field contract) and grouped **per cluster**:
+        ``{cluster_id, label, capabilities, pairing?}`` — the exact shape
+        the relay's replace-mode parser accepts (W8). The nested ``pairing``
+        is the partner pairing's CURRENT lifecycle state (all states, so the
+        server's Approve-Card tracks approvals and the decision echo stops
+        by itself once the decided state is re-mirrored), stripped of any
+        key material like the T-113 ``pairings`` field.
+
+        Replace-mode semantics (like ``forward_slots``): the field is the
+        FULL mirror. When the capability exchange is wired the field rides
+        every beat — an EMPTY catalog rides as ``[]`` (an explicit clear);
+        without an exchange the field is omitted (``None`` → the server
+        keeps its rows). A store read failure never breaks the beat (logged,
+        field omitted).
+        """
+        catalog = self._catalog_index()
+        if catalog is None:
+            return None
+        try:
+            offers = catalog.remote_offers(None)
+            subscriptions = catalog.remote_subscriptions(None)
+        except Exception as exc:  # noqa: BLE001 — the mirror must not break the beat
+            log.warning("fed_external mirror read failed: %s", exc)
+            return None
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for kind, rows in (("offer", offers), ("subscription", subscriptions)):
+            for row in rows:
+                cluster_id = str(row.get("cluster_id") or "")
+                capability = str(row.get("capability") or "")
+                if not cluster_id or not capability:
+                    continue
+                item: dict[str, Any] = {
+                    "cluster_id": cluster_id,
+                    "capability": capability,
+                    "updated_at": row.get("updated_at"),
+                }
+                blob = row.get(kind)
+                if blob is not None:
+                    item[kind] = blob  # verbatim (the exchange carried it)
+                groups.setdefault(cluster_id, []).append(item)
+        pairings = self._pairing_mirror_states()
+        out: list[dict[str, Any]] = []
+        for cluster_id in sorted(set(groups) | set(pairings)):
+            if not cluster_id:
+                continue
+            items = sorted(
+                groups.get(cluster_id) or [],
+                key=lambda item: (
+                    item["capability"],
+                    "offer" if "offer" in item else (
+                        "subscription" if "subscription" in item else ""
+                    ),
+                ),
+            )
+            entry: dict[str, Any] = {
+                "cluster_id": cluster_id,
+                "label": cluster_id,
+                "capabilities": items,
+            }
+            mirror = pairings.get(cluster_id)
+            if mirror is not None:
+                entry["pairing"] = mirror
+            out.append(entry)
+        return out
+
+    def _pairing_mirror_states(self) -> dict[str, dict[str, Any]]:
+        """The partner pairing's current state per cluster (T-244 nested).
+
+        The full lifecycle rides (pending/approved/attached/denied — the
+        server's Approve-Card reads it and :meth:
+        `_apply_pairing_decisions` consumes the response echo, whose
+        ``pending`` gate expires once the decided state is re-mirrored).
+        Only INBOUND rows (the partner's hello — the pairing gate's approve
+        unit) are mirrored; our own outbound offers are daemon-internal
+        bookkeeping. Per cluster the newest row wins, and the field set is
+        exactly the T-113 mirror — no ``key_offer``, nothing key-shaped.
+        """
+        if self.pairing is None:
+            return {}
+        states: dict[str, dict[str, Any]] = {}
+        for recipient in self.fed_config.recipients:
+            cluster_id = recipient.id
+            try:
+                rows = [
+                    r for r in self.pairing.pairings_for(cluster_id)
+                    if str(r.get("direction") or "inbound") != "outbound"
+                ]
+            except Exception as exc:  # noqa: BLE001 — the mirror must not break the beat
+                log.warning(
+                    "pairing mirror read failed for %s: %s", cluster_id, exc
+                )
+                continue
+            latest: dict[str, Any] | None = None
+            for row in rows:
+                if (
+                    latest is None
+                    or str(row.get("created_at") or "")
+                    > str(latest.get("created_at") or "")
+                ):
+                    latest = row
+            if latest is None:
+                continue
+            states[cluster_id] = {
+                "transport": latest.get("transport"),
+                "cluster_id": cluster_id,
+                "fingerprint": latest.get("fingerprint"),
+                "route": latest.get("route"),
+                "state": latest.get("state"),
+                "requested_at": latest.get("created_at"),
+            }
+        return states
+
+    def _declare_grant_caps(
+        self, caps: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Add the T-243 fed-field declaration to the reported caps.
+
+        The limits and the target cluster are **2 fields of the capability
+        description** (T-243b): our own ``federation.offer`` entries that
+        carry grant fields declare them as the flat dict fields
+        ``fed_limits`` + ``fed_target_cluster`` on the same-named cap row.
+        Only ``fed: true`` entries (the Expose of the grant model, T-116)
+        declare; ``fed_limits`` carries just the axes at least 1 (W6: a
+        ``0`` axis is unlimited — the relay's exposures parser would loudly
+        reject it) and an entry with limit axes but NO target is not
+        declarable (an exposure needs WHERE and HOW-MUCH together —
+        warned). Production derives ``forward_caps`` from the same offer
+        list, so every declarable entry has its cap row; a grant-bearing
+        entry whose cap is not reported (an explicit forward_caps override)
+        contributes nothing.
+        """
+        for entry in self.fed_config.offer:
+            if not entry.get("fed"):
+                continue
+            capability = str(MetadataIndex._offer_capability(entry) or "")
+            if not capability:
+                continue
+            grant = parse_grant(entry, capability=capability)
+            if grant is None or not grant.strict:
+                continue
+            target = grant.target or ""
+            limits = {
+                axis: value
+                for axis, value in grant.limits_dict().items()
+                if int(value) >= 1
+            }
+            if not target:
+                if limits:
+                    log.warning(
+                        "GRANT_TARGET_MISSING capability=%s — the offer "
+                        "declares %s but no target_cluster; it cannot become "
+                        "an exposure (T-243 needs both fields together)",
+                        capability, sorted(limits),
+                    )
+                continue
+            for cap in caps:
+                if cap.get("name") == capability:
+                    cap["fed_limits"] = dict(limits)
+                    cap["fed_target_cluster"] = target
+                    break
+        return caps
+
+    def _apply_fed_limits(self, hb: Any) -> None:
+        """Consume the heartbeat response's fed-limit set (T-243d, T-120).
+
+        The relay echoes ``{"set_hash": "sha256:<hex>", "exposures": [...]}``
+        — the limit set declared through the T-243 heartbeat fields and
+        confirmed in ``fed_exposures`` (the operator's view may have edited
+        it). Application feeds the **enforcement path**: every exposure is
+        registered on the fair-use registry under its grant key
+        (``(fed_target_cluster, capability)`` — the same key the outbound
+        claim gate and the inbound mirror gate use), with the registry's
+        rebuild-on-drift budget continuity. A CHANGED ``set_hash`` is the
+        T-120 limit-drift signal: logged, counted, applied. Fields are
+        omitted by pre-W8 relays (plain-worker responses) — a no-op.
+        """
+        if not isinstance(hb, dict):
+            return
+        limit_set = hb.get(FED_LIMITS_FIELD)
+        if limit_set is None:
+            if self._fed_limits_hash is not None:
+                log.info(
+                    "FED_LIMITS_CLEAR — the heartbeat response no longer "
+                    "carries a fed-limit set (previous hash %s); enforcement "
+                    "falls back to the config grants until the next echo",
+                    self._fed_limits_hash,
+                )
+                self._fed_limits_hash = None
+            return
+        if not isinstance(limit_set, dict):
+            log.warning("heartbeat response %s is not a mapping — ignored", FED_LIMITS_FIELD)
+            return
+        exposures = limit_set.get("exposures")
+        set_hash = str(limit_set.get("set_hash") or "")
+        if not isinstance(exposures, list):
+            log.warning(
+                "heartbeat response %s carries no exposures list — ignored",
+                FED_LIMITS_FIELD,
+            )
+            return
+        applied = 0
+        for exposure in exposures:
+            if not isinstance(exposure, dict):
+                log.warning(
+                    "fed_limits exposure %r is not a mapping — skipped", exposure
+                )
+                continue
+            capability = str(exposure.get("capability") or "")
+            target = str(exposure.get("fed_target_cluster") or "")
+            if not capability or not target:
+                log.warning(
+                    "fed_limits exposure without capability/target_cluster "
+                    "— skipped: %r", exposure,
+                )
+                continue
+            self.fairuse.for_cap(
+                target, capability, limits=(exposure.get("limits") or {})
+            )
+            applied += 1
+        previous = self._fed_limits_hash
+        if set_hash and set_hash != previous:
+            if previous is not None:
+                self.fed_limits_drifts += 1
+                log.info(
+                    "FED_LIMITS_DRIFT — the enforced limit set changed "
+                    "(%s → %s); %d exposure(s) re-applied at the grant keys",
+                    previous, set_hash, applied,
+                )
+            else:
+                log.info(
+                    "FED_LIMITS_APPLIED hash=%s exposures=%d — the relay "
+                    "echo's limit set is in force",
+                    set_hash, applied,
+                )
+            self._fed_limits_hash = set_hash
+        self.fed_limits_applied += 1
 
     def _in_flight_map(self) -> dict[str, int]:
         """Build the ``in_flight`` heartbeat map.
