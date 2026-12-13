@@ -254,6 +254,61 @@ def test_a2_daemon_entry_wires_the_index_and_the_pin_gate_is_live(
 
 
 # ---------------------------------------------------------------------------
+# A3 — routed sync_inbox pulls per route (no _require_client crash)
+# ---------------------------------------------------------------------------
+def test_a3_routed_sync_inbox_pulls_per_route_and_skips_denied_route(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Routed mode must pull the pending results through each route's own
+    client — the legacy-only ``_require_client()`` must stop crashing every
+    production sync cycle. A route whose client is refused (B2: plaintext
+    http:// without the opt-in) is SKIPPED with a warning, not fatal."""
+    import logging
+
+    import httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    t.route_config = {
+        "http~https://ok-side": ("https://ok-side:8791", "tok-ok"),
+        "http~http://denied-side": ("http://denied-side:8791", "tok-bad"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "ok-side"
+        mid = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json={"message_id": mid, "payload": {"r": 1}})
+
+    t._mock_transport = httpx.MockTransport(handler)
+    t.pending_ids = {"res-a3-1"}
+
+    inbox = tmp_path / "inbox"
+    with caplog.at_level(logging.DEBUG, logger="federation.http"):
+        pulled = t.sync_inbox(inbox)  # must NOT raise RuntimeError
+
+    assert pulled == ["res-a3-1"]
+    assert (inbox / "res-a3-1.json").exists()
+    # the denied route was skipped with its loud log — no client was built
+    assert "FED_HTTP_DENIED" in caplog.text
+    assert list(t._routed_clients) == ["http~https://ok-side"]
+
+
+def test_a3_routed_sync_inbox_no_pending_and_denied_only_route_is_quiet(
+    tmp_path: Path,
+) -> None:
+    """Routed mode with nothing to pull answers [] — and no crash when the
+    only configured route is the refused plaintext one."""
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    t.route_config = {"http~http://denied-side": ("http://denied:8791", "t")}
+    t.pending_ids = set()
+    assert t.sync_inbox(tmp_path / "inbox") == []  # no RuntimeError
+
+
+# ---------------------------------------------------------------------------
 
 def test_a1_sign_unpinned_pairing_builds_no_v2_handle(tmp_path, caplog):
     """A row without ANY sign material (pre-T-252 remote) is skipped: no
