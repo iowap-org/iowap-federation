@@ -151,7 +151,9 @@ class _R2Node:
             kwargs["queue_seconds"] = queue_seconds
         if queue_capacity is not None:
             kwargs["queue_capacity"] = queue_capacity
-        self.fairuse = FairUseRegistry(**kwargs)
+        self.fairuse = FairUseRegistry(counters=self.index, **{
+            k: v for k, v in kwargs.items() if k in ("enforce", "clock")}
+        )
         self.daemon = FederationDaemon(
             self.client,
             {"heartbeat_interval": 30},
@@ -165,6 +167,16 @@ class _R2Node:
                 local_sk=sk, pairing=self.pairing),
         )
         self.daemon.registry.reconcile()
+        # B5/B2: a test-controlled hold queue (Frist + capacity) rides the
+        # node fixture the same way test_grants wires it.
+        if queue_seconds is not None and hasattr(self.daemon, "limit_queue"):
+            from federation.fairuse import LimitQueue as _LQ
+
+            self.daemon.limit_queue = _LQ(
+                queue_seconds=queue_seconds,
+                queue_capacity=queue_capacity or 16,
+                clock=clock,
+            )
 
     def mirror_key_policy(self, cap: str = "image.mflux", **axis: Any) -> FairUse:
         """A policy registered under the mirror grant key of ``cap``."""
@@ -566,3 +578,92 @@ class TestB4ConfirmedLimitsWin:
         policy = node.fairuse.for_cap("fed-b", "image.mflux")
         assert policy.max_daily == 2
         assert policy.max_parallel == 1
+
+
+# --------------------------------------------------------------------- #
+# B5 — the queue sweep runs per inbox cycle
+# --------------------------------------------------------------------- #
+
+
+class TestB5QueueSweepInInboxCycle:
+    def test_sweep_runs_once_per_inbox_cycle(
+        self, isolated_fs: Path, monkeypatch,
+    ) -> None:
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True},
+        ])
+        calls: list[int] = []
+        monkeypatch.setattr(
+            node.daemon, "_fairuse_queue_sweep", lambda: calls.append(1))
+        node.daemon._inbox_cycle()
+        node.daemon._inbox_cycle()
+        assert len(calls) == 2
+
+    def test_sweep_failure_is_contained_like_the_neighbours(
+        self, isolated_fs: Path, monkeypatch, caplog,
+    ) -> None:
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True},
+        ])
+
+        def _boom() -> int:
+            raise RuntimeError("sweep crashed")
+
+        monkeypatch.setattr(node.daemon, "_fairuse_queue_sweep", _boom)
+        with caplog.at_level(logging.ERROR, logger="federation.federation_node"):
+            node.daemon._inbox_cycle()  # must not raise
+        assert any("sweep" in r.getMessage().lower()
+                   for r in caplog.records)
+
+    def test_held_task_resumes_after_rate_window_reset(
+        self, isolated_fs: Path,
+    ) -> None:
+        clock = FixedClock(utc(2026, 10, 22, 14, 0))
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", clock=clock, offer=[
+            {"name": "image.mflux", "fed": True,
+             "target_cluster": "fed-b", "max_rate_per_min": 1,
+             "max_daily": 5},
+        ], queue_seconds=3600)
+        first = write_inbox_file(
+            isolated_fs, "m-b5-1", mirror_task("m-b5-1", stage="st-1"))
+        assert node.daemon._process_inbox_file("_self", first) == "submitted"
+        second = write_inbox_file(
+            isolated_fs, "m-b5-2", mirror_task("m-b5-2", stage="st-2"))
+        assert node.daemon._process_inbox_file("_self", second) == "held"
+
+        # the rate window resets (next minute) → one inbox cycle resumes it
+        clock.advance(minutes=1)
+        assert node.daemon._inbox_cycle() >= 0
+        assert len(node.client.submit_calls) == 2
+        assert node.daemon.limit_queue.size(("fed-b", "image.mflux")) == 0
+        assert not second.exists()
+
+    def test_held_task_expires_fristgerecht_at_deadline(
+        self, isolated_fs: Path, caplog,
+    ) -> None:
+        clock = FixedClock(utc(2026, 10, 22, 14, 0))
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", clock=clock, offer=[
+            {"name": "image.mflux", "fed": True,
+             "target_cluster": "fed-b", "max_rate_per_min": 1,
+             "max_daily": 50},
+        ], queue_seconds=60)
+        first = write_inbox_file(
+            isolated_fs, "m-b5-e1", mirror_task("m-b5-e1", stage="st-1"))
+        assert node.daemon._process_inbox_file("_self", first) == "submitted"
+        held = write_inbox_file(
+            isolated_fs, "m-b5-e2", mirror_task("m-b5-e2", stage="st-2"))
+        assert node.daemon._process_inbox_file("_self", held) == "held"
+
+        # the Frist passes (60 s) → the cycle drops the held task
+        # fristgerecht: logged, never silent
+        clock.advance(minutes=2)
+        with caplog.at_level(logging.INFO):
+            node.daemon._inbox_cycle()
+        expired = [
+            r for r in caplog.records
+            if "FAIRUSE_QUEUE_EXPIRED" in r.getMessage()
+        ]
+        assert expired, "expiry must be logged, never dropped silently"
+        assert not held.exists()
+        assert len(node.client.submit_calls) == 1  # only the first task ran
+        assert node.daemon.limit_queue.size(("fed-b", "image.mflux")) == 0
