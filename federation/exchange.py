@@ -75,6 +75,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from federation.index import MetadataIndex
+from federation.namespace import (  # noqa: F401 — the import path's namespacing surface (T-117)
+    is_namespaced,
+    namespaced,
+    split_namespaced,
+)
 
 log = logging.getLogger("federation.exchange")
 
@@ -229,6 +234,7 @@ class ExchangeManager:
             )
             return "duplicate"
 
+        self._apply_import_gate(cluster_id, offers)
         self.index.replace_remote_offers(cluster_id, offers)
         self.index.replace_remote_subscriptions(cluster_id, subscriptions)
         self.index.record_exchange(
@@ -244,6 +250,30 @@ class ExchangeManager:
             len(offers), len(subscriptions), len(routes),
         )
         return "exchange"
+
+    # T-117: the import gate — every applied exchange's offers are pinned
+    # against their expected interface form. The check lives ON the import
+    # path (the check that today was missing — SPEC S-6); drift invalidates
+    # ONLY the imported instance (cluster + capability), never the
+    # neighbouring mirrors, and the mirror itself stays verbatim.
+    def _apply_import_gate(self, cluster_id: str, offers: list[Any]) -> None:
+        """Pin / compare every offer's ``schema_hash`` on import."""
+        for entry in offers:
+            capability = MetadataIndex._offer_capability(entry)
+            if not capability:
+                continue
+            schema_hash = (
+                entry.get("schema_hash") if isinstance(entry, dict) else None
+            )
+            state = self.index.import_pin_check(cluster_id, capability, schema_hash)
+            if state == MetadataIndex.PIN_INVALID:
+                log.warning(
+                    "IMPORT_PIN_DRIFT cluster=%s capability=%s — the imported "
+                    "offer's schema_hash does not match the pinned form; the "
+                    "instance is invalidated (federation:%s:%s unusable until "
+                    "the pinned form returns)",
+                    cluster_id, capability, cluster_id, capability,
+                )
 
 
 def _utcnow_iso() -> str:

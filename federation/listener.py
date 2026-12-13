@@ -137,6 +137,33 @@ def _rotate_inbox(inbox_dir: Path, max_files: int) -> int:
     return removed
 
 
+def _task_pin_verdict(
+    index: MetadataIndex | None, envelope: Any
+) -> str | None:
+    """The T-117 import check on the task leg: compare against the pin.
+
+    Only task envelopes (``type == "task"`` / ``direction == "forward"``)
+    carry a capability form that can be misused; the sender cluster comes
+    from the envelope's ``_origin.peer`` provenance, the capability from the
+    envelope. Everything that cannot name a pin (no index, no cluster, no
+    capability, no fingerprint on either side) passes — the compare is
+    read-only and stateless.
+    """
+    if index is None or not isinstance(envelope, dict):
+        return None
+    etype = str(envelope.get("type") or "")
+    direction = str(envelope.get("direction") or "")
+    if etype != "task" and direction != "forward":
+        return None
+    peer = str((envelope.get("_origin") or {}).get("peer") or "")
+    capability = str(envelope.get("capability") or "")
+    if not peer or not capability:
+        return None
+    return index.task_pin_check(
+        peer, capability, envelope.get("schema_hash")
+    )
+
+
 def create_listener_app(
     config: NodeConfig,
     *,
@@ -361,6 +388,28 @@ def create_listener_app(
                 detail="empty body",
             )
         envelope, message_id = _extract_envelope(body)
+
+        # T-117: the schema-pin gate — a task envelope whose ``schema_hash``
+        # disagrees with the pinned form of the (sender cluster, capability)
+        # pair is rejected rather than silently misused (the check the
+        # concept's step 3 demands; the pin lives in the same index). The
+        # compare is READ-ONLY — only an applied exchange imports a form —
+        # and it runs BEFORE the replay guard so a rejection never consumes
+        # the message's dedupe slot.
+        if _task_pin_verdict(state["index"], envelope) == "mismatch":
+            log.warning(
+                "SCHEMA_PIN_REJECTED message_id=%s — the task envelope's "
+                "schema_hash disagrees with the pinned form of the imported "
+                "instance",
+                message_id,
+            )
+            emit_event(
+                "MESSAGE_REJECTED", message_id=message_id, reason="schema-pin"
+            )
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content=inbox_rejected(message_id, reason="schema-pin"),
+            )
 
         # Replay guard — reject a duplicate *before* the inbox write. The
         # guard emits MESSAGE_REJECTED on its own; we surface an inline

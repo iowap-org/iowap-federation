@@ -71,6 +71,7 @@ from federation.index import (
     ensure_partition_dir,
     partition_path as _partition_path,
 )
+from federation.namespace import namespaced, split_namespaced
 from federation.lifecycle import (
     Lifecycle,
     LifecycleRegistry,
@@ -394,7 +395,23 @@ class FederationDaemon:
                 log.warning("stage references unknown recipient %r", remote)
                 return None
         if recipient is None:
-            if len(recipients) == 1:
+            namespace = split_namespaced(str(stage.get("capability") or ""))
+            if namespace is not None:
+                # T-117: a namespaced capability names EXACTLY one cluster —
+                # the recipient whose id is the cluster segment. Its route
+                # is the remote's (the cluster route), never a local
+                # capability, so the import never shadows the local claim
+                # paths. There is no single-recipient fallback for imports.
+                try:
+                    recipient = self.fed_config.recipient(namespace[0])
+                except KeyError:
+                    log.warning(
+                        "stage for a namespaced capability %r is unroutable: "
+                        "no configured recipient for cluster %r",
+                        stage.get("capability"), namespace[0],
+                    )
+                    return None
+            elif len(recipients) == 1:
                 recipient = recipients[0]
             else:
                 return None
@@ -425,6 +442,25 @@ class FederationDaemon:
             return None
         return recipient, route
 
+    @staticmethod
+    def _forward_capability(
+        stage: dict[str, Any], recipient: Recipient
+    ) -> str | None:
+        """The wire form of a claimed stage's capability for ``recipient``.
+
+        T-117: a namespaced capability (``federation:<cluster>:<cap>``) is
+        the importer's local view — the envelope that travels to the cluster
+        names the remote's verbatim capability (the raw segment), so the
+        remote's re-submission into its own relay is unprefixed. Only when
+        the resolved recipient IS the named cluster (otherwise the stage was
+        addressed explicitly, and the claimed name is what the claimed
+        stage said).
+        """
+        namespace = split_namespaced(str(stage.get("capability") or ""))
+        if namespace is not None and namespace[0] == recipient.id:
+            return namespace[1]
+        return None
+
     def _correlation_scope(
         self, drain_scope: str | None, envelope: dict[str, Any]
     ) -> str:
@@ -446,11 +482,22 @@ class FederationDaemon:
             return str((envelope.get("_origin") or {}).get("peer") or "")
         return drain_scope
 
-    def _build_forward_envelope(self, stage: dict[str, Any]) -> dict[str, Any]:
+    def _build_forward_envelope(
+        self,
+        stage: dict[str, Any],
+        *,
+        capability_override: str | None = None,
+    ) -> dict[str, Any]:
         """Build a plaintext forward envelope for a claimed stage.
 
         ``remote_task_id`` carries OUR ``stage_id`` so the remote's reply can
         correlate back to this stage (see ``_process_inbox_file``).
+
+        ``capability_override`` (T-117): when the claimed capability was
+        namespaced and resolved to its cluster's recipient, the envelope
+        names the REMOTE's verbatim capability — the namespace is the
+        importer's local view; on the wire between clusters a capability
+        travels under its offering side's unprefixed name.
 
         T-109: the stage payload may name a ``route``
         (``<transport>~<recipient>``); it is lifted into top-level
@@ -460,7 +507,10 @@ class FederationDaemon:
         """
         stage_id = str(stage.get("stage_id") or "")
         task_id = str(stage.get("task_id") or "")
-        capability = str(stage.get("capability") or "")
+        capability = str(
+            capability_override if capability_override
+            else stage.get("capability") or ""
+        )
         payload = dict(stage.get("payload") or {})
         route = str(payload.pop("route", "") or "")
         # If the payload already carries the remote task id (a re-forward),
@@ -517,7 +567,10 @@ class FederationDaemon:
                 manifest.name,
             )
             return None
-        envelope = self._build_forward_envelope(stage)
+        envelope = self._build_forward_envelope(
+            stage,
+            capability_override=self._forward_capability(stage, recipient),
+        )
         # T-118: the resolved route is THE address of this message. When the
         # stage payload carried no explicit route, the envelope still names
         # the chosen one (from the recipient's routes).
@@ -1396,6 +1449,16 @@ class FederationDaemon:
         caps = [{"name": FEDERATION_CAP, "claimable": True}] + [
             {"name": c, "claimable": True} for c in self.forward_caps
         ]
+        # T-117: the imported instances ride the SAME report with their
+        # namespaced names — the relay makes them claimable exactly as the
+        # local ones. Only pinned (drift-free) instances are reported; a
+        # namespaced name can never collide with an unprefixed local cap,
+        # but the report dedupes defensively anyway.
+        reported = {c["name"] for c in caps}
+        for entry in self._imported_claim_caps():
+            if entry["name"] not in reported:
+                caps.append(entry)
+                reported.add(entry["name"])
         error: str | None = None
         try:
             self.client.maybe_refresh_token()
@@ -1527,7 +1590,9 @@ class FederationDaemon:
     def _claim_loop(self) -> None:
         """Thread 2: claim stages for approved caps → route → transport outbox."""
         while not self._stop_event.is_set():
-            for cap in list(self.forward_caps):
+            # T-117: the sources are recomputed per cycle — a fresh exchange
+            # imports (or invalidates) instances without a daemon restart.
+            for cap in self._claim_sources():
                 if self._stop_event.is_set():
                     break
                 self._claim_and_forward(cap)
@@ -1764,6 +1829,57 @@ class FederationDaemon:
         field rides along); everything else stays local.
         """
         return [dict(e) for e in self.fed_config.offer if e.get("fed")]
+
+    # ------------------------------------------------------------------ #
+    # T-117: the namespaced import view of the remote capability catalog
+    # ------------------------------------------------------------------ #
+
+    def _imported_claim_caps(self) -> list[dict[str, Any]]:
+        """Valid imported instances as claimable heartbeat entries (T-117).
+
+        The import view of the exchange's remote catalog: one heartbeat entry
+        per mirrored offer whose pin is ``pinned`` —
+        ``{"name": "federation:<cluster_id>:<capability>", "claimable": True}``.
+        Drifted instances (pin ``invalid``) are absent — the instance is
+        dead until the pinned form returns on a fresh exchange. Requires the
+        capability exchange wired (the import path owns the catalog store).
+        """
+        if self.exchange is None or self.exchange.index is None:
+            return []
+        try:
+            rows = self.exchange.index.imported_caps()
+        except Exception as exc:  # noqa: BLE001 — the report must never break the heartbeat
+            log.warning("imported_caps view failed: %s", exc)
+            return []
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if row.get("state") != MetadataIndex.PIN_PINNED:
+                continue
+            if not row.get("cluster_id") or not row.get("capability"):
+                continue
+            out.append(
+                {
+                    "name": namespaced(
+                        str(row["cluster_id"]), str(row["capability"])
+                    ),
+                    "claimable": True,
+                }
+            )
+        return out
+
+    def _claim_sources(self) -> list[str]:
+        """The capabilities the claim loop polls (T-117).
+
+        The configured forward caps first (order stable), then every valid
+        imported instance under its namespaced name. Local caps stay
+        unprefixed — a namespaced name can never shadow one.
+        """
+        caps = list(self.forward_caps)
+        for entry in self._imported_claim_caps():
+            name = str(entry["name"])
+            if name not in caps:
+                caps.append(name)
+        return caps
 
     def _ensure_recipient_crypto(self, recipient: Recipient) -> "Crypto | V2Crypto | None":
         """Resolve (and cache) the recipient crypto for the sealed channel.

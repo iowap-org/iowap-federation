@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from federation.lifecycle import MessageState, TERMINAL_STATES
+from federation.namespace import namespaced
 
 log = logging.getLogger("federation.index")
 
@@ -139,6 +140,23 @@ CREATE TABLE IF NOT EXISTS exchanges (
     arrival_route TEXT,               -- the route the last exchange ran on
     applied_at    TEXT NOT NULL
 );
+-- T-117 schema-hash pinning: the expected interface form of every imported
+-- capability, keyed (cluster_id, capability) — exactly the instance
+-- granularity of the drift rule: the pinned form is what an applied
+-- exchange's offer/schema_hash must match, drift INVALIDATES the instance
+-- (state 'invalid') until the pinned form returns, and only that instance.
+-- An empty schema_hash pins the form as "unknown" (the first concrete
+-- form seen at import is adopted once, then guarded).
+CREATE TABLE IF NOT EXISTS capability_pins (
+    cluster_id  TEXT NOT NULL,
+    capability  TEXT NOT NULL,
+    schema_hash TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL,
+    pinned_at   TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_capability_pins_state ON capability_pins(state);
 CREATE TABLE IF NOT EXISTS remote_offers (
     cluster_id TEXT NOT NULL,
     capability TEXT NOT NULL,
@@ -1006,6 +1024,169 @@ class MetadataIndex:
         return self._remote_entries(
             rows, column="subscription", extra="subscription"
         )
+
+    # ------------------------------------------------------------------ #
+    # schema-hash pinning (T-117) — the expected form of imported caps
+    # ------------------------------------------------------------------ #
+
+    PIN_PINNED = "pinned"
+    PIN_INVALID = "invalid"
+
+    @staticmethod
+    def _schema_hash_text(schema_hash: object) -> str:
+        """Normalise an arriving fingerprint to its stored (`''`-able) form."""
+        if isinstance(schema_hash, str):
+            return schema_hash
+        if schema_hash is None:
+            return ""
+        return str(schema_hash)
+
+    def import_pin_check(
+        self, cluster_id: str, capability: str, schema_hash: object
+    ) -> str:
+        """The import gate: pin the expected form, detect drift (T-117).
+
+        Applied on every fresh exchange import for each offer entry. The
+        arriving ``schema_hash`` is compared against the pinned (expected)
+        form of this instance — ``(cluster_id, capability)``:
+
+        * no pin yet → the arriving form is pinned (an empty form pins
+          "form unknown", state ``pinned``);
+        * pin without a concrete form and the import carries one → the
+          first form seen is ADOPTED (one-shot — an unknown form cannot
+          guard anything yet);
+        * arriving form equals the pinned one → ``pinned`` (after drift,
+          only the exact pinned form revives the instance);
+        * anything else (drift) → ``INVALID``: the instance is invalidated,
+          the pinned expectation is kept (the form is guarded, never moved).
+
+        Returns the resulting state, ``PIN_PINNED`` or ``PIN_INVALID``. The
+        remote-offer mirror is untouched — the pin verdict only decides the
+        instance's usability (the claimable report, the claim routing and
+        the listener's task gate).
+        """
+        if not cluster_id or not capability:
+            raise ValueError(
+                "import_pin_check needs a cluster_id and a capability"
+            )
+        arriving = self._schema_hash_text(schema_hash)
+        now = _utcnow_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT schema_hash, state FROM capability_pins "
+                "WHERE cluster_id = ? AND capability = ?",
+                (cluster_id, capability),
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO capability_pins "
+                    "(cluster_id, capability, schema_hash, state, "
+                    " pinned_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (cluster_id, capability, arriving, self.PIN_PINNED,
+                     now, now),
+                )
+                return self.PIN_PINNED
+            expected = row["schema_hash"] or ""
+            if arriving and not expected:
+                # first concrete form for an instance pinned as "unknown"
+                self._conn.execute(
+                    "UPDATE capability_pins SET schema_hash = ?, state = ?, "
+                    "updated_at = ? WHERE cluster_id = ? AND capability = ?",
+                    (arriving, self.PIN_PINNED, now, cluster_id, capability),
+                )
+                return self.PIN_PINNED
+            if arriving and expected:
+                if arriving == expected:
+                    self._conn.execute(
+                        "UPDATE capability_pins SET state = ?, updated_at = ? "
+                        "WHERE cluster_id = ? AND capability = ?",
+                        (self.PIN_PINNED, now, cluster_id, capability),
+                    )
+                    return self.PIN_PINNED
+                # drift: the expectation stays, the instance dies
+                self._conn.execute(
+                    "UPDATE capability_pins SET state = ?, updated_at = ? "
+                    "WHERE cluster_id = ? AND capability = ?",
+                    (self.PIN_INVALID, now, cluster_id, capability),
+                )
+                return self.PIN_INVALID
+            # no fingerprint in the import → the pin is untouched (form
+            # unknown legs stay readable, never adopted backwards)
+            return (
+                row["state"]
+                if row["state"] in (self.PIN_PINNED, self.PIN_INVALID)
+                else self.PIN_PINNED
+            )
+
+    def task_pin_check(
+        self, cluster_id: str, capability: str, schema_hash: object
+    ) -> str | None:
+        """The task-leg compare: read-only, never writes the pin (T-117).
+
+        Returns ``"mismatch"`` when the arriving ``schema_hash`` disagrees
+        with the pinned form — or when the pinned instance is invalidated —
+        and ``None`` when the task may pass (no pin, no arriving fingerprint
+        to compare, or the pinned form). The compare is the listener's
+        check; only an applied exchange can change the pin.
+        """
+        if not cluster_id or not capability:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT schema_hash, state FROM capability_pins "
+                "WHERE cluster_id = ? AND capability = ?",
+                (cluster_id, capability),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["state"] == self.PIN_INVALID:
+            return "mismatch"
+        expected = row["schema_hash"] or ""
+        arriving = self._schema_hash_text(schema_hash)
+        if not expected or not arriving:
+            return None
+        return None if arriving == expected else "mismatch"
+
+    def imported_caps(self) -> list[dict[str, Any]]:
+        """The import view of the remote catalog (T-117).
+
+        Every mirrored offer (``remote_offers``) joined with its pin:
+        ``{"cluster_id", "capability", "name", "schema_hash", "state"}`` —
+        the namespaced ``name`` is the DEC form
+        ``federation:<cluster_id>:<capability>``. Rows whose mirror predates
+        the feature (no pin at all) resolve to an empty fingerprint and the
+        ``pinned`` state (status-quo-ante: claimable, form unknown). The
+        full table is returned — CALLERS decide by ``state`` what is usable
+        (drifted instances stay visible for the dashboard, unused for
+        claims).
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT o.cluster_id AS cluster_id, o.capability AS capability,"
+                " p.schema_hash AS schema_hash, p.state AS state"
+                " FROM remote_offers o"
+                " LEFT JOIN capability_pins p"
+                "   ON o.cluster_id = p.cluster_id"
+                "  AND o.capability = p.capability"
+                " ORDER BY o.cluster_id, o.capability"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            out.append(
+                {
+                    "cluster_id": row["cluster_id"],
+                    "capability": row["capability"],
+                    "name": namespaced(row["cluster_id"], row["capability"]),
+                    "schema_hash": row["schema_hash"] or "",
+                    "state": (
+                        row["state"]
+                        if row["state"] in (self.PIN_PINNED, self.PIN_INVALID)
+                        else self.PIN_PINNED
+                    ),
+                }
+            )
+        return out
+
 
     # ------------------------------------------------------------------ #
     # maintenance
