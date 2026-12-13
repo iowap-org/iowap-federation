@@ -27,7 +27,6 @@ id. Findings triaged against PR #3 code (2026-12-13):
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -161,6 +160,100 @@ def test_a1_listener_handles_keyed_by_the_signing_fingerprint(tmp_path):
     assert inner["payload"] == {"n": 11}
     assert header["sender_fp"] == keys["sign_fp"]
 
+
+# ---------------------------------------------------------------------------
+# A2 — the daemon entry wires ``index`` (schema-pin gate live)
+# ---------------------------------------------------------------------------
+def _b3_boot_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, dict[str, Any], dict[str, dict[str, Any]]]:
+    """The b3 constellation, READY to boot: node.yaml + an attached
+    (A1-real-shape) pairing row + the same-fs pin store."""
+    from federation import paths as fed_paths
+    from federation.crypto import public_key_fingerprint
+    from federation.paths import node_state_db_path
+    from tests.test_listener_security import _b3_keypairs, _b3_yaml
+
+    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
+    keys = _b3_keypairs()
+    tx = keys["tx"]
+    cfg_path = tmp_path / "node.yaml"
+    cfg_path.write_text(_b3_yaml(tx["static_pk_b64"], tx["sign_pk_b64"]))
+    index = MetadataIndex(node_state_db_path())
+    index.upsert_pairing(
+        transport="http",
+        cluster_id="fed-a",
+        fingerprint=public_key_fingerprint(tx["static_pk"]),
+        state="attached",
+        route="http~https://fed-a:8791",
+        key_offer=tx["static_pk_b64"],
+        sign_public_key=tx["sign_pk_b64"],
+        sign_fingerprint=tx["sign_fp"],
+        direction="inbound",
+    )
+    return cfg_path, tx, keys
+
+
+def test_a2_daemon_entry_wires_the_index_and_the_pin_gate_is_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The daemon entry must pass the node-level state.db as ``index`` too:
+    ``state["index"]`` becomes non-None and the T-117 schema-pin gate runs
+    LIVE (a drifting schema_hash on a pinned instance is a 409)."""
+    from fastapi.testclient import TestClient
+    from nacl.public import PrivateKey
+    from nacl.signing import SigningKey
+
+    import yaml as _yaml
+
+    from federation.crypto import decode_public_key
+    from federation.envelope import build_plaintext_envelope
+    from federation.envelope import seal
+    from federation.index import MetadataIndex
+    from federation.listener import create_app_from_config_file
+    from federation.paths import node_state_db_path
+    from federation.crypto import V2Crypto
+
+    cfg_path, tx, keys = _b3_boot_ready(tmp_path, monkeypatch)
+    # pin the (fed-a, cap-x) instance to its honest form BEFORE the boot
+    index = MetadataIndex(node_state_db_path())
+    index.import_pin_check("fed-a", "cap-x", "hash-ok")
+
+    app = create_app_from_config_file(str(cfg_path))
+    # A2: the listener state carries the index now (the pin gate's source)
+    assert app.state.fed["index"] is not None
+
+    raw_cfg = _yaml.safe_load(cfg_path.read_text())
+    identity_sk = decode_public_key(raw_cfg["federation"]["pairing"]["identity_key"])
+    signing_seed = decode_public_key(raw_cfg["federation"]["crypto"]["signing_seed"])
+    sender = V2Crypto(
+        static_sk=tx["static_sk"],
+        sign_seed=tx["seed"],
+        remote_static_pk=bytes(PrivateKey(identity_sk).public_key),
+        remote_sign_pk=bytes(SigningKey(signing_seed).verify_key),
+    )
+
+    def _post(mid: str, schema_hash: str) -> Any:
+        task = build_plaintext_envelope(
+            type="task", direction="forward", capability="cap-x",
+            payload={"n": 1}, message_id=mid,
+        )
+        task["schema_hash"] = schema_hash
+        task["_origin"] = {"peer": "fed-a"}
+        return TestClient(app).post(
+            "/fed/v1/inbox",
+            json=seal(sender, task, message_id=mid, route="http~https://fed-a:8791"),
+            headers={"Authorization": "Bearer tok-a"},
+        )
+
+    drifting = _post("a2-drift-1", "hash-drift")
+    assert drifting.status_code == 409, drifting.json()
+    assert drifting.json()["reason"] == "schema-pin"
+    honest = _post("a2-pin-1", "hash-ok")
+    assert honest.status_code == 202, honest.json()
+
+
+# ---------------------------------------------------------------------------
 
 def test_a1_sign_unpinned_pairing_builds_no_v2_handle(tmp_path, caplog):
     """A row without ANY sign material (pre-T-252 remote) is skipped: no
