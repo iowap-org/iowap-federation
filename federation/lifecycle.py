@@ -609,19 +609,39 @@ class PersistentReplayGuard:
     # -- the ReplayGuard contract ----------------------------------------
 
     def check_and_add(self, message_id: str) -> bool:
+        """Claim ``message_id`` — in ONE atomic SQLite statement (D2).
+
+        The old claim was two autocommit round-trips (SELECT, then INSERT):
+        two guard instances sharing ONE state.db — two connections, two
+        locks — both saw the missing row and both claimed it (an at-least-
+        once re-send arrived twice). Now the whole claim is a single
+        ``INSERT ... ON CONFLICT DO UPDATE ... WHERE``: a missing row
+        inserts (claim), a row past its TTL re-arms through the WHERE
+        clause (the expiry comparison is epoch math — an unparseable
+        stored expiry yields NULL and the row never reopens, fail-closed
+        exactly like the historical ``_parse_stored`` rule), and a live
+        row leaves ``rowcount`` at 0 (replay → False). SQLite serialises
+        the one statement across connections, so two guard instances agree
+        on exactly one claim; our own threads still share the connection
+        lock (the in-memory :class:`ReplayGuard` needed nothing at all).
+        """
         now = self._now()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT expires_at FROM replay_seen WHERE message_id = ?",
-                (message_id,),
-            ).fetchone()
-            fresh = row is None or _parse_stored(row["expires_at"]) <= now
-            if fresh:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO replay_seen "
-                    "(message_id, seen_at, expires_at) VALUES (?, ?, ?)",
-                    (message_id, now.isoformat(), self._expires_at(now)),
-                )
+            cur = self._conn.execute(
+                "INSERT INTO replay_seen (message_id, seen_at, expires_at) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(message_id) DO UPDATE SET "
+                "seen_at = excluded.seen_at, expires_at = excluded.expires_at "
+                "WHERE CAST(strftime('%s', replay_seen.expires_at) AS INTEGER) "
+                "<= CAST(strftime('%s', ?) AS INTEGER)",
+                (
+                    message_id,
+                    now.isoformat(),
+                    self._expires_at(now),
+                    now.isoformat(),
+                ),
+            )
+            fresh = cur.rowcount > 0
             self._checks_since_prune += 1
             if self._checks_since_prune >= self._CHECKS_PER_PRUNE:
                 self._checks_since_prune = 0

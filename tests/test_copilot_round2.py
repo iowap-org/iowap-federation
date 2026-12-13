@@ -473,6 +473,87 @@ def test_a4_shared_drain_sealed_v2_without_handle_stays_and_quarantines(
 
 
 # ---------------------------------------------------------------------------
+# D2 — PersistentReplayGuard claims in ONE atomic statement
+# ---------------------------------------------------------------------------
+def test_d2_replay_guard_claims_atomically_across_instances(tmp_path):
+    """Two guard instances sharing ONE state.db must agree on exactly one
+    claim. The old SELECT-then-INSERT raced across instances (separate
+    locks, two connections): barrier-released threads on the same id
+    double-claimed. Now the claim is ONE SQLite statement per call."""
+    import threading
+
+    from federation.lifecycle import PersistentReplayGuard
+
+    db = tmp_path / "state.db"
+    guard_a = PersistentReplayGuard(db, ttl=3600.0)
+    guard_b = PersistentReplayGuard(db, ttl=3600.0)
+    ids = [f"d2-race-{i}" for i in range(25)]  # 50 claim rounds across both
+    claims: dict[str, int] = {}
+    barrier = threading.Barrier(2)  # one waiting thread per guard
+    lock = threading.Lock()
+
+    def hammer(guard):
+        def run():
+            for mid in ids:
+                barrier.wait()  # full field on the line, every round
+                try:
+                    claimed = guard.check_and_add(mid)
+                except Exception:
+                    claimed = False
+                if claimed:
+                    with lock:
+                        claims[mid] = claims.get(mid, 0) + 1
+        return run
+
+    threads = [threading.Thread(target=hammer(guard_a)) for _ in range(1)]
+    threads += [threading.Thread(target=hammer(guard_b)) for _ in range(1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    # each id is claimed EXACTLY once across both guard instances
+    assert all(claims.get(mid, 0) == 1 for mid in ids), claims
+    for mid in ids:
+        assert mid in guard_a and mid in guard_b
+
+    # the contract intact: release opens the slot again (F6)
+    guard_a.release("d2-race-0")
+    assert guard_a.check_and_add("d2-race-0") is True
+
+
+def test_d2_replay_guard_expired_claim_rearms_and_corrupt_stays_closed(tmp_path):
+    """A row past its TTL re-arms (the old per-row re-arm semantic); a row
+    with an unparseable expiry never reopens (fail-closed, like the
+    historical _parse_stored rule)."""
+    from datetime import UTC, datetime, timedelta
+
+    from federation.lifecycle import PersistentReplayGuard
+
+    db = tmp_path / "state.db"
+    guard = PersistentReplayGuard(db, ttl=3600.0)
+    now = guard._now()
+    old_expiry = datetime.now(UTC) - timedelta(seconds=10)
+    with guard._conn:  # noqa: SIM115 — test-only direct seed
+        guard._conn.execute(
+            "INSERT INTO replay_seen (message_id, seen_at, expires_at) "
+            "VALUES ('d2-expired', ?, ?)",
+            (now.isoformat(), old_expiry.isoformat()),
+        )
+        guard._conn.execute(
+            "INSERT INTO replay_seen (message_id, seen_at, expires_at) "
+            "VALUES ('d2-corrupt', ?, 'garbage')",
+            (now.isoformat(),),
+        )
+    assert guard.check_and_add("d2-expired") is True  # TTL past → fresh claim
+    assert guard.check_and_add("d2-corrupt") is False  # never reopened
+    with guard._conn:  # noqa: SIM115
+        row = guard._conn.execute(
+            "SELECT expires_at FROM replay_seen WHERE message_id = 'd2-corrupt'"
+        ).fetchone()
+    assert row["expires_at"] == "garbage"  # the closed row was not re-armed
+
+
+# ---------------------------------------------------------------------------
 
 def test_a1_sign_unpinned_pairing_builds_no_v2_handle(tmp_path, caplog):
     """A row without ANY sign material (pre-T-252 remote) is skipped: no
@@ -505,3 +586,5 @@ def test_a1_sign_unpinned_pairing_builds_no_v2_handle(tmp_path, caplog):
         )
     assert handles == {}
     assert "v2 receiver handle" in caplog.text
+
+
