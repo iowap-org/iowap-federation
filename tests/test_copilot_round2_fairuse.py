@@ -35,11 +35,13 @@ from federation.exchange import ExchangeManager
 from federation.fairuse import (
     FairUse,
     FairUseRegistry,
+    LimitQueue,
     day_window_key,
 )
 from federation.federation_node import FederationDaemon
 from federation.index import MetadataIndex
 from federation.pairing import PairingManager
+from tests.test_federation_node import register
 from tests.test_pairing_gate import write_inbox_file
 
 # --------------------------------------------------------------------- #
@@ -302,3 +304,106 @@ class TestB1ExposeGrantGate:
         )
         fpath = write_inbox_file(isolated_fs, "m-ns-foreign", foreign)
         assert node.daemon._process_inbox_file("_self", fpath) == "skipped"
+
+
+# --------------------------------------------------------------------- #
+# B2 — max_parallel enforced inbound (slot reserved until completion)
+# --------------------------------------------------------------------- #
+
+
+class TestB2ParallelInbound:
+    def test_parallel_cap_queues_inbound_task(
+        self, isolated_fs: Path, caplog,
+    ) -> None:
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True},
+        ])
+        policy = node.mirror_key_policy(max_parallel=1)
+        first = write_inbox_file(
+            isolated_fs, "m-b2-1", mirror_task("m-b2-1", stage="st-1"))
+        assert node.daemon._process_inbox_file("_self", first) == "submitted"
+        assert policy.in_flight == 1  # the admission reserved the slot
+        # The cap is reached → the second task is queued, never through.
+        second = write_inbox_file(
+            isolated_fs, "m-b2-2", mirror_task("m-b2-2", stage="st-2"))
+        clock = FixedClock(utc(2026, 10, 22, 14, 0))
+        node.daemon.limit_queue = LimitQueue(
+            queue_seconds=3600, queue_capacity=10, clock=clock)
+        with caplog.at_level(logging.INFO, logger="federation.fairuse"):
+            action = node.daemon._process_inbox_file("_self", second)
+        assert action == "held"
+        assert second.exists()  # held ≠ dropped
+        assert len(node.client.submit_calls) == 1
+        # the queued demand sits in the bounded queue with a Frist
+        assert node.daemon.limit_queue.size(("fed-b", "image.mflux")) == 1
+
+        # The slot frees again (completion) → the queued task is processed
+        # by the sweep (B5): the cap gate is load-bearing, not decorative.
+        assert node.daemon._release_inbound_slot("st-1") is True
+        assert policy.in_flight == 0
+        changed = node.daemon._fairuse_queue_sweep()
+        assert changed >= 1
+        assert len(node.client.submit_calls) == 2
+        assert node.daemon.limit_queue.size(("fed-b", "image.mflux")) == 0
+
+    def test_submit_failure_releases_the_reserved_slot(self, isolated_fs) -> None:
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True},
+        ])
+        policy = node.mirror_key_policy(max_parallel=5)
+
+        def _boom(*_a: Any, **_k: Any) -> dict[str, str]:
+            raise RuntimeError("relay down")
+
+        node.client.submit_simple_task = _boom  # type: ignore[method-assign]
+        task = mirror_task("m-b2-fail", stage="st-f")
+        path = write_inbox_file(isolated_fs, "m-b2-fail", task)
+        assert node.daemon._process_inbox_file("_self", path) == "skipped"
+        # the slot is released, not leaked; the credit stands (a claimed
+        # arrival counts toward the day's budget even when it failed fast)
+        assert policy.in_flight == 0
+
+    def test_return_leg_write_releases_the_mirror_slot(self, isolated_fs) -> None:
+        """The T-249 return leg is the mirror task's completion: writing a
+        result for the sender's stage frees the slot that admission took."""
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True},
+        ])
+        policy = node.mirror_key_policy(max_parallel=1)
+        register(isolated_fs, "http")
+        node.daemon.registry.reconcile()  # late registration → re-reconcile
+        first = write_inbox_file(
+            isolated_fs, "m-b2-r1", mirror_task("m-b2-r1", stage="st-1"))
+        assert node.daemon._process_inbox_file("_self", first) == "submitted"
+        assert policy.in_flight == 1
+        result_mid = node.daemon._write_result_file(
+            node.daemon.fed_config.recipients[0],
+            "http~https://fed-b:8791",
+            {
+                "message_id": "m-result-1", "type": "result",
+                "direction": "reply", "capability": "image.mflux",
+                "remote_task_id": "st-1", "payload": {"done": True},
+                "_origin": {"peer": "fed-a", "stage_id": "st-1",
+                            "task_id": ""},
+            },
+        )
+        assert result_mid is not None  # the result shipped through http
+        assert policy.in_flight == 0  # released by the completion leg
+        # an unknown stage id releases nothing
+        assert node.daemon._release_inbound_slot("never-bound") is False
+
+    def test_policy_is_not_created_for_not_offered_capability(
+        self, isolated_fs: Path,
+    ) -> None:
+        """B1 ∩ B2 seam: the reject precedes the registry — no policy, no
+        slot, no window credit for a capability we never exposed."""
+        node = _R2Node(isolated_fs, "fed-a", "fed-b", offer=[
+            {"name": "image.mflux", "fed": True},
+        ])
+        task = mirror_task("m-nope", cap="ghost.cap", stage="st-x")
+        path = write_inbox_file(isolated_fs, "m-nope", task)
+        assert node.daemon._process_inbox_file("_self", path) == "skipped"
+        assert node.daemon.fairuse.for_cap("fed-b", "ghost.cap") is None \
+            or node.index.fairuse_window_count(
+                "fed-b", "ghost.cap", day_window_key(),
+            ) == 0
