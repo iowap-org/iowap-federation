@@ -153,7 +153,7 @@ def fed_config(recipient: Recipient) -> NodeConfig:
     return NodeConfig(
         node_name="fed-a",
         recipients=[recipient],
-        offer=[{"capability": "image.gen", "name": "image.gen"}],
+        offer=[{"capability": "image.gen", "name": "image.gen", "fed": True}],
     )
 
 

@@ -131,7 +131,7 @@ def fed_config() -> NodeConfig:
                 routes=("http~https://fed-b:8791",),
             )
         ],
-        offer=[{"capability": "image.gen", "name": "image.gen"}],
+        offer=[{"capability": "image.gen", "name": "image.gen", "fed": True}],
     )
 
 

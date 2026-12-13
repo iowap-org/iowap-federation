@@ -93,6 +93,9 @@ def node_b_on_a(isolated_fs: Path) -> NodeConfig:
         recipients=[A],
         listener_token="tok-a",
         allow_plaintext_legacy=True,
+        # B1 (Copilot #5): the drain of a forward task asserts the mirror
+        # gate's positive path — the fixture declares the exposure it uses.
+        offer=[{"name": "image.gen", "fed": True}],
     )
 
 
