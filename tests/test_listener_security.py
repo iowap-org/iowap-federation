@@ -741,3 +741,127 @@ def test_f5_bodies_inside_the_cap_pass(tmp_path):
     assert r.status_code == 202
     assert (inbox / "ok-1.json").exists()
 
+
+# ---------------------------------------------------------------------------
+# F7 — pairing sign-required gate: an approved pairing without a verifiable
+# sign offer is NOT attached; the row stays approved-waiting
+# ---------------------------------------------------------------------------
+def _f7_pairing_setup(tmp_path, remote, *, sign_required: bool):
+    """A PairingManager on a fresh index with the F7 flag wired."""
+    from federation.pairing import PairingManager
+    from federation.index import MetadataIndex
+    from tests.test_pairing import fresh_keypair
+
+    idx = MetadataIndex(tmp_path / "state.db")
+    return PairingManager(
+        cluster_id="fed-a",
+        identity_sk=fresh_keypair()[1],
+        index=idx,
+        sign_required=sign_required,
+    ), idx
+
+
+def _f7_sign_block(envelope: dict, sign_pk):
+    """Attach a consistent T-252 sign offer block to a hello envelope."""
+    from federation.crypto import encode_public_key, signing_fingerprint
+
+    envelope["payload"]["sign_public_key"] = encode_public_key(sign_pk)
+    envelope["payload"]["sign_fingerprint"] = signing_fingerprint(sign_pk)
+    return envelope
+
+
+def test_f7_sign_required_blocks_attach_without_sign_offer(tmp_path, caplog):
+    """F7: required + hello without a sign offer → the approved row stays
+    approved-waiting; the pairing is never attached, no keys pinned."""
+    import logging
+
+    from federation.pairing import APPROVED, ATTACHED
+    from tests.test_pairing import fresh_keypair, hello_env
+
+    remote = fresh_keypair()
+    pm, idx = _f7_pairing_setup(tmp_path, remote, sign_required=True)
+    env = hello_env(remote)
+    fp = env["payload"]["fingerprint"]
+    assert pm.process_hello(env) == "pending"
+    with caplog.at_level(logging.WARNING):
+        newly = pm.apply_decisions(
+            [{"cluster_id": "fed-b", "fingerprint": fp, "decision": "approved"}]
+        )
+    assert newly == []
+    rows = idx.pairings_for_cluster("fed-b")
+    assert rows and all(r["state"] == APPROVED for r in rows)
+    assert not any(r["state"] == ATTACHED for r in rows)
+    assert pm.pairing_counts()["attached"] == 0
+    assert pm.pinned_sign_key("fed-b") is None
+    assert "PAIRING_SIGN_REQUIRED" in caplog.text
+
+
+def test_f7_sign_required_attaches_with_a_valid_sign_offer(tmp_path, caplog):
+    """F7: required + hello WITH a verifiable sign offer → attach as usual."""
+    import logging
+
+    from federation.crypto import generate_signing_keypair
+    from federation.pairing import ATTACHED
+    from tests.test_pairing import fresh_keypair, hello_env
+
+    remote = fresh_keypair()
+    sign_pk, _seed = generate_signing_keypair()
+    pm, idx = _f7_pairing_setup(tmp_path, remote, sign_required=True)
+    env = _f7_sign_block(hello_env(remote), sign_pk)
+    assert pm.process_hello(env) == "pending"
+    with caplog.at_level(logging.WARNING):
+        newly = pm.apply_decisions(
+            [{
+                "cluster_id": "fed-b",
+                "fingerprint": env["payload"]["fingerprint"],
+                "decision": "approved",
+            }]
+        )
+    assert newly == ["fed-b"]
+    assert any(
+        r["state"] == ATTACHED for r in idx.pairings_for_cluster("fed-b")
+    )
+    assert pm.pinned_sign_key("fed-b") == sign_pk
+    assert "PAIRING_SIGN_REQUIRED" not in caplog.text
+
+
+def test_f7_default_false_keeps_the_fallback_attach(tmp_path):
+    """F7: default (not required) keeps the migration affordance — a hello
+    without a sign offer still attaches (sign-unpinned, warned elsewhere)."""
+    from federation.pairing import ATTACHED
+    from tests.test_pairing import fresh_keypair, hello_env
+
+    remote = fresh_keypair()
+    pm, idx = _f7_pairing_setup(tmp_path, remote, sign_required=False)
+    env = hello_env(remote)
+    assert pm.process_hello(env) == "pending"
+    pm.apply_decisions(
+        [{
+            "cluster_id": "fed-b",
+            "fingerprint": env["payload"]["fingerprint"],
+            "decision": "approved",
+        }]
+    )
+    assert any(
+        r["state"] == ATTACHED for r in idx.pairings_for_cluster("fed-b")
+    )
+
+
+def test_f7_config_implies_sign_required_with_v2_only():
+    """F7: ``envelope_v2_only`` implies ``pairing_sign_required=True``
+    unless it is explicitly overridden in node.yaml."""
+    from federation.config import load_node_config_from_dict
+
+    implied = load_node_config_from_dict(
+        {"federation": {"envelope_v2_only": True}}
+    )
+    assert implied.pairing_sign_required is True
+    overridden = load_node_config_from_dict(
+        {"federation": {"envelope_v2_only": True,
+                        "pairing_sign_required": False}}
+    )
+    assert overridden.pairing_sign_required is False
+    plain = load_node_config_from_dict({"federation": {}})
+    assert plain.pairing_sign_required is False
+
+

@@ -121,6 +121,7 @@ class PairingManager:
         identity_sk: bytes,
         index: MetadataIndex,
         sign_seed: bytes | None = None,
+        sign_required: bool = False,
     ) -> None:
         if not cluster_id:
             raise PairingError("cluster_id must be non-empty")
@@ -129,6 +130,11 @@ class PairingManager:
                 f"identity_sk must be 32 bytes, got {len(identity_sk)}"
             )
         self.cluster_id = cluster_id
+        # F7 (security review 2026-12-13): when set, an approved pairing
+        # without a verifiable sign offer is NOT attached (the row stays
+        # approved-waiting, ``PAIRING_SIGN_REQUIRED``). The config loader
+        # implies True from ``envelope_v2_only`` unless explicitly set.
+        self.sign_required = bool(sign_required)
         self.identity_sk = bytes(identity_sk)
         self.identity_pk = bytes(PrivateKey(self.identity_sk).public_key)
         self.identity_fingerprint = public_key_fingerprint(self.identity_pk)
@@ -296,6 +302,14 @@ class PairingManager:
                                     envelope.get("message_id"),
                                     "hello_fingerprint")
             return "spoof"
+        # F7b (security review 2026-12-13) — ENTWARNUNG: a sign-fingerprint
+        # MISMATCH is a deliberate SPOOF ALARM, never a fallback path. The
+        # claim names the cluster's stored identity, so a different verify
+        # key there means a foreign identity (or a tampered store) — falling
+        # back would reward the tamper. The only non-alarming legacy path is
+        # a row without ANY stored sign offer (pre-T-252 remote): an
+        # absence, not a mismatch — that one warns (PAIRING_SIGN_UNPINNED)
+        # and is governed by the F7 gate when ``sign_required`` is set.
         # T-252: a foreign SIGN key under a known identity fingerprint is a
         # spoof alarm too (identical logic, second half of the identity).
         if offered_sign is not None:
@@ -507,6 +521,18 @@ class PairingManager:
                             "pinned (the identity key still pins)",
                             row["cluster_id"], row["transport"],
                         )
+                if self.sign_required and not (
+                    sign_offer and sign_ok
+                ):
+                    log.error(
+                        "PAIRING_SIGN_REQUIRED cluster=%s transport=%s — "
+                        "pairing approved but the stored hello carries no "
+                        "verifiable sign offer; NOT attached (the row stays "
+                        "approved-waiting; the remote must re-pair with a "
+                        "sign-capable hello)",
+                        row["cluster_id"], row["transport"],
+                    )
+                    continue
                 self.index.update_pairing_state(
                     row["transport"], row["cluster_id"], ATTACHED
                 )

@@ -164,6 +164,11 @@ class NodeConfig:
     # still fresh, the POST is refused with 429 instead of shedding fresh
     # ACKed work. ``federation.inbox_shed_grace_seconds`` in node.yaml.
     inbox_shed_grace_seconds: float = 600.0
+    # F7 (security review 2026-12-13): pairings must carry a verifiable
+    # Ed25519 sign offer to attach. The loader implies True when
+    # ``envelope_v2_only`` is set, unless the node.yaml explicitly
+    # overrides it (``federation.pairing_sign_required``).
+    pairing_sign_required: bool = False
     # T-116/T-121: the fair-use gate (enforcement + queue bounds).
     fairuse: FairUseConfig = field(default_factory=FairUseConfig)
 
@@ -287,6 +292,22 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         explicit=bool(fairuse_raw),
     )
 
+    # F7 (security review 2026-12-13): the pairing sign gate — implied True
+    # by envelope_v2_only unless the node.yaml explicitly overrides it (the
+    # explicit False survives a v2-only cut-over, with a log when implied).
+    if "pairing_sign_required" in fed_section:
+        pairing_sign_required = bool(fed_section["pairing_sign_required"])
+    else:
+        pairing_sign_required = bool(fed_section.get("envelope_v2_only")
+                                     or False)
+        if pairing_sign_required:
+            log.info(
+                "F7: envelope_v2_only implies pairing_sign_required=True — "
+                "an approved pairing without a verifiable sign offer will "
+                "NOT attach (explicit override: federation."
+                "pairing_sign_required)"
+            )
+
     return NodeConfig(
         node_name=raw.get("node_name", "federation"),
         offer=list(offer),
@@ -303,6 +324,8 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         inbox_shed_grace_seconds=float(
             fed_section.get("inbox_shed_grace_seconds", 600)
         ),
+        # F7: the sign-required flag computed above.
+        pairing_sign_required=pairing_sign_required,
         fairuse=fairuse,
     )
 

@@ -3062,6 +3062,9 @@ def main(argv: list[str] | None = None) -> int:
             # identity key — the v2 mesh ascends from the handshake without
             # a manual sign-key copy.
             sign_seed=signing_seed,
+            # F7: attach gate — hellos without a verifiable sign offer do
+            # not pin/attach (implied True by envelope_v2_only in config).
+            sign_required=fed_config.pairing_sign_required,
         )
         # T-114: the exchange shares the pairing's node-level state.db —
         # the dedupe state and the remote capability catalog are durable.
