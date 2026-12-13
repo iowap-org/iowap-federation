@@ -733,18 +733,32 @@ def create_listener_app(
             _validate_message_id(str(header["message_id"]))
             emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
             return inner, header["message_id"], header
-        # Plaintext fallback (CLOSED — T-111, M4/N3): a plaintext body is
-        # only tolerated when no crypto is configured at all (legacy
-        # listeners) or when it is a handshake hello (the pairing
-        # bootstrap rides plaintext by design, W2).
+        # Plaintext fallback — A5 (Copilot-Runde 2): the gate is closed by
+        # CONFIGURATION, not by the look-up result. A plaintext body is
+        # tolerated only for the handshake hello (the pairing bootstrap
+        # rides plaintext by design, W2) or on an explicitly plaintext-only
+        # listener: NO crypto configured at all AND the
+        # ``federation.allow_plaintext_legacy`` hatch. A dict-mode handle
+        # miss (unknown ``sender_fp``) or a crypto-less listener without
+        # the hatch no longer rides the ``crypto_box is None`` pass-through
+        # — a plaintext TASK is a 400 (+ MESSAGE_REJECTED).
         etype = str(raw.get("type") or "")
-        if crypto_box is not None and etype != HANDSHAKE_TYPE:
+        if etype != HANDSHAKE_TYPE and not (
+            not state["crypto"]
+            and bool(getattr(state["config"], "allow_plaintext_legacy", False))
+        ):
+            raw_mid = raw.get("message_id")
+            emit_event(
+                "MESSAGE_REJECTED",
+                message_id=raw_mid if isinstance(raw_mid, str) else "unknown",
+                reason="plaintext-closed",
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
-                    "plaintext envelope rejected: this listener enforces "
-                    "end-to-end encryption (v2 sealed channel); only the "
-                    "handshake bootstrap rides plaintext"
+                    "plaintext envelope rejected (plaintext-closed): this "
+                    "listener enforces end-to-end encryption (v2 sealed "
+                    "channel); only the handshake bootstrap rides plaintext"
                 ),
             )
         message_id = raw.get("message_id")
@@ -1119,13 +1133,17 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
     """Build the listener app from ``node.yaml`` (daemon entry point).
 
     Copilot review 2026-12-13 (F8 relocation): the receiver crypto handles
-    are built HERE — one per attached inbound pairing, keyed by the sender
-    fingerprint (the v2 wire carries ``sender_fp`` in the clear, so the
-    lookup works). A peering config with no attached pairing and no
-    ``federation.allow_plaintext_legacy`` still refuses to boot (fail-closed,
-    F8) — but the check must live at the daemon entry point, not in the
-    generic ``create_listener_app`` factory, which has no access to the
-    node's identity keys (that refusal broke every production boot).
+    are built HERE — one per attached inbound pairing, keyed by the
+    sender fingerprint (the v2 wire carries ``sender_fp`` in the clear, so the
+    lookup works). Copilot round 2 (A5): the refuse fires only when
+    NOTHING is attached AND NOTHING is pending — a config that awaits its
+    first hello boots handshake-only (dict mode; the sealed gate stays
+    closed until the attach). A peering config with no attached pairing,
+    no pending one and no ``federation.allow_plaintext_legacy`` still
+    refuses to boot (fail-closed, F8) — the check must live at the daemon
+    entry point, not in the generic ``create_listener_app`` factory,
+    which has no access to the node's identity keys (that refusal broke
+    every production boot).
     """
     config = load_node_config(path)
     # Ensure the default inbox directory exists. The daemon drains this
@@ -1164,14 +1182,33 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
     handles = make_listener_crypto_handles(
         pairing, local_sk=identity_sk, sign_seed=signing_seed
     )
+    # A5 (Copilot-Runde 2): the refuse fires only when NOTHING is attached
+    # AND NOTHING is pending. A pending pairing is a legal handshake-only
+    # boot — the first hello rides plaintext, the attach follows and the
+    # E2 refresh serves the real handles. Boot it in DICT mode (empty
+    # handle map): the body gate stays fail-closed (plaintext tasks → 400
+    # plaintext-closed; a v2 miss → E2 refresh) while handshake-only
+    # boots — and attached-but-unpinned pairings — keep the listener alive.
+    crypto_arg: dict[str, Any] | None = handles or None
     if config.recipients and not handles and not config.allow_plaintext_legacy:
-        raise RuntimeError(
-            "F8 fail-closed: peering is configured but the node has no "
-            "attached pairing yet — the listener would silently refuse "
-            "every sealed envelope. Attach the pairing pair(s) first "
-            "(handshake) or set federation.allow_plaintext_legacy: true "
-            "to explicitly run pre-T-101."
-        )
+        rows = [
+            row
+            for state_name in ("attached", "pending")
+            for direction in ("inbound", "outbound")
+            for row in pairing.index.pairings_by_state(
+                state_name, direction=direction
+            )
+        ]
+        if not rows:
+            raise RuntimeError(
+                "F8 fail-closed: peering is configured but the node has no "
+                "attached (or pending) pairing yet — the listener could not "
+                "serve any peer. Attach the pairing pair(s) first "
+                "(handshake) or set federation.allow_plaintext_legacy: true "
+                "to explicitly run pre-T-101."
+            )
+
+        crypto_arg = {}
 
     return create_listener_app(
         config,
@@ -1185,7 +1222,7 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
         # F2: the durable replay guard lives in the same node-level
         # state.db — dedupe survives a listener restart.
         db_path=node_state_db_path(),
-        crypto=handles or None,
+        crypto=crypto_arg,
         # E2 (Copilot-Runde 2): the receiver handles above are a boot
         # snapshot — wire the SAME factory the snapshot used, so a pairing
         # approved after the boot is rebuilt on a handle miss (the POST

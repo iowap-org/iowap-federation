@@ -588,3 +588,165 @@ def test_a1_sign_unpinned_pairing_builds_no_v2_handle(tmp_path, caplog):
     assert "v2 receiver handle" in caplog.text
 
 
+# ---------------------------------------------------------------------------
+# A5 — the plaintext gate closes; a pending pairing keeps the boot open
+# ---------------------------------------------------------------------------
+def _a5_config(**kw: Any) -> Any:
+    """A listener config with NO peering and NO hatch (override freely)."""
+    from federation.config import NodeConfig
+
+    return NodeConfig(node_name="fed-a", listener_token="fed_t_secret", **kw)
+
+
+def _a5_auth() -> dict[str, str]:
+    return {"Authorization": "Bearer fed_t_secret"}
+
+
+def _a5_plain_task(mid: str) -> dict[str, Any]:
+    from datetime import UTC, datetime
+
+    return {
+        "message_id": mid,
+        "type": "task",
+        "direction": "forward",
+        "capability": "image.gen",
+        "created_at": datetime.now(UTC).isoformat(),
+        "payload": {"prompt": "hi"},
+    }
+
+
+def test_a5_cryptoless_gate_rejects_the_plaintext_task(tmp_path, caplog):
+    """A listener with NO crypto configured rejects a plaintext TASK
+    (400 + MESSAGE_REJECTED reason=``plaintext-closed``) unless the
+    operator opted into the plaintext-only legacy mode. The old gate let
+    the body pass whenever the looked-up handle was ``None`` — including
+    the dict-mode miss and the crypto-less listener."""
+    import logging
+
+    from fastapi.testclient import TestClient
+
+    from federation.listener import create_listener_app
+
+    app = create_listener_app(_a5_config(), inbox_dir=tmp_path / "inbox")
+    with caplog.at_level(logging.INFO):
+        r = TestClient(app).post(
+            "/fed/v1/inbox",
+            json=_a5_plain_task("a5-closed-1"),
+            headers=_a5_auth(),
+        )
+    assert r.status_code == 400, r.json()
+    assert "plaintext-closed" in r.json()["detail"]
+    assert "MESSAGE_REJECTED" in caplog.text
+    assert "plaintext-closed" in caplog.text  # reason='plaintext-closed'
+    assert not (tmp_path / "inbox" / "a5-closed-1.json").exists()
+
+
+def test_a5_hatch_keeps_the_plaintext_only_legacy_listener_open(tmp_path):
+    """The explicit hatch keeps the legacy leg: crypto=None +
+    ``allow_plaintext_legacy`` → a plaintext task still reaches the inbox
+    (the pre-T-101 operators opted in)."""
+    from fastapi.testclient import TestClient
+
+    from federation.listener import create_listener_app
+
+    app = create_listener_app(
+        _a5_config(allow_plaintext_legacy=True), inbox_dir=tmp_path / "inbox"
+    )
+    r = TestClient(app).post(
+        "/fed/v1/inbox", json=_a5_plain_task("a5-legacy-1"), headers=_a5_auth()
+    )
+    assert r.status_code == 202, r.json()
+    assert (tmp_path / "inbox" / "a5-legacy-1.json").exists()
+
+
+def test_a5_dict_handle_miss_keeps_the_gate_closed(tmp_path):
+    """674 core: with per-pairing handles (dict mode) a plaintext task
+    that names no known sender must NOT ride the look-up miss as an
+    allowed plaintext — the gate closes it (400 plaintext-closed)."""
+    from fastapi.testclient import TestClient
+
+    from federation.listener import create_listener_app
+
+    keys = _round2_keys()
+    app = create_listener_app(
+        _a5_config(),
+        inbox_dir=tmp_path / "inbox",
+        crypto={keys["sign_fp"]: _own_v2_crypto(keys)},  # the pinned sender only
+    )
+    r = TestClient(app).post(
+        "/fed/v1/inbox", json=_a5_plain_task("a5-miss-1"), headers=_a5_auth()
+    )
+    assert r.status_code == 400, r.json()
+    assert "plaintext-closed" in r.json()["detail"]
+
+
+def test_a5_the_plaintext_handshake_bootstrap_still_rides_plaintext(tmp_path):
+    """The pairing hello stays plaintext-by-design (W2): it is accepted
+    on a dict-handles listener that closes every other plaintext body."""
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+
+    from federation.crypto import encode_public_key
+    from federation.listener import create_listener_app
+
+    keys = _round2_keys()
+    app = create_listener_app(
+        _a5_config(),
+        inbox_dir=tmp_path / "inbox",
+        crypto={keys["sign_fp"]: _own_v2_crypto(keys)},
+    )
+    hello = {
+        "message_id": "a5-hello-1",
+        "type": "handshake",
+        "direction": "handshake",
+        "capability": "",
+        "created_at": datetime.now(UTC).isoformat(),
+        "payload": {
+            "cluster_id": "fed-b",
+            "fingerprint": keys["static_fp"],
+            "key_offer": encode_public_key(bytes.fromhex("ab" * 32)),
+            "sign_public_key": keys["tx_sign_b64"],
+        },
+        "route": "http~https://fed-b:8791",
+    }
+    r = TestClient(app).post("/fed/v1/inbox", json=hello, headers=_a5_auth())
+    assert r.status_code == 202, r.json()
+    assert (tmp_path / "inbox" / "a5-hello-1.json").exists()
+
+
+def test_a5_entry_boots_handshake_only_when_a_pairing_is_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1101: the entry's boot refuse fires only when NOTHING is attached
+    AND NOTHING is pending — a peered config that awaits its first hello
+    boots (dict mode: the sealed gate stays closed until the pairing
+    attaches and the E2 refresh serves the handle)."""
+    from federation import paths as fed_paths
+    from federation.crypto import public_key_fingerprint
+    from federation.listener import create_app_from_config_file
+    from federation.paths import node_state_db_path
+    from tests.test_listener_security import _b3_keypairs, _b3_yaml
+
+    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
+    tx = _b3_keypairs()["tx"]
+    cfg_path = tmp_path / "node.yaml"
+    cfg_path.write_text(_b3_yaml(tx["static_pk_b64"], tx["sign_pk_b64"]))
+    index = MetadataIndex(node_state_db_path())
+    index.upsert_pairing(
+        transport="http",
+        cluster_id="fed-a",
+        fingerprint=public_key_fingerprint(tx["static_pk"]),
+        state="pending",  # the hello is in flight — NOT attached yet
+        route="http~https://fed-a:8791",
+        key_offer=tx["static_pk_b64"],
+        sign_public_key=tx["sign_pk_b64"],
+        sign_fingerprint=tx["sign_fp"],
+        direction="inbound",
+    )
+    app = create_app_from_config_file(str(cfg_path))  # must not raise
+    state = app.state.fed
+    assert state["crypto"] == {}  # dict mode — the body gate stays fail-closed
+    assert state["index"] is not None  # A2 regression: still wired
+
+
