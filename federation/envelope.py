@@ -56,11 +56,12 @@ Two entry points:
 
 from __future__ import annotations
 
+import base64 as _base64
 import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from federation.crypto import (
@@ -70,11 +71,10 @@ from federation.crypto import (
     SizeError,
     SizeGuard,
     V2Crypto,
-    encode_public_key,
     sign_detached,
-    verify_detached,
     v2_open_bytes,
     v2_seal_bytes,
+    verify_detached,
 )
 
 log = logging.getLogger("federation.envelope")
@@ -100,7 +100,7 @@ ENVELOPE_VERSION_V2 = 2
 
 def _utcnow_iso() -> str:
     """Strict RFC3339 UTC timestamp (seconds precision, 'Z' suffix)."""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
 def _canonical_json(obj: Any) -> bytes:
@@ -425,8 +425,6 @@ def _open_v2(
 # JSON-facing encode/decode; crypto.py owns the wire nonce||ciphertext pack).
 # ---------------------------------------------------------------------------
 
-import base64 as _base64  # noqa: E402
-
 
 def _b64(b: bytes) -> str:
     return _base64.b64encode(b).decode("ascii")
@@ -482,5 +480,5 @@ def parse_created_at(created_at: str) -> datetime:
         s = s[:-1] + "+00:00"
     dt = datetime.fromisoformat(s)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt

@@ -1,6 +1,12 @@
-from pathlib import Path
-from federation.paths import (ensure_federation_dirs, federation_root,
-                              registry_dir, remote_dirs, transport_dirs)
+import pytest
+
+from federation.paths import (
+    ensure_federation_dirs,
+    federation_root,
+    registry_dir,
+    remote_dirs,
+    transport_dirs,
+)
 
 
 def test_federation_root(tmp_path, monkeypatch):
@@ -20,9 +26,6 @@ def test_ensure_federation_dirs_creates(tmp_path, monkeypatch):
     inbox, outbox = ensure_federation_dirs("fed-b")
     assert inbox.is_dir()
     assert outbox.is_dir()
-
-
-import pytest
 
 
 @pytest.fixture
