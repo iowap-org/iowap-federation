@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,20 @@ RESULTS_PATH = "/fed/v1/results"  # /{message_id} appended
 DISCOVER_PATH = "/fed/v1/discover"
 ACK_PATH = "/fed/v1/ack"
 
+# R3-5 (Copilot-Runde 3, the docs security posture): the admitted
+# message-id class — the same rule the listener validates on every wire id
+# (F1: ``GET /fed/v1/results/{id}``). The sync_inbox write site names the
+# LOCAL inbox file from an id the PEER CONTROLS, so the same class + the
+# containment belts apply here (no leading dot, no separator, no ``..``).
+_MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+
+
+def _safe_message_id(mid: str) -> bool:
+    """Is ``id`` inside the admitted naming class (a filename-safe role)?"""
+    if not mid:
+        return False
+    return bool(_MESSAGE_ID_RE.match(mid)) and ".." not in mid
+
 # Default per-request timeout. The listener is on a trusted peer; a few
 # seconds is plenty and keeps a hung peer from blocking the sync cycle.
 DEFAULT_TIMEOUT = 10.0
@@ -72,9 +87,16 @@ class HttpTransport(Transport):
         self._url: str = ""
         self._token: str = ""
         # Pending remote task ids the caller wants results polled for.
-        # Set via ``pending_ids`` (or passed to sync_inbox) — minimal T-095
-        # contract; the full poll loop is T-096.
-        self.pending_ids: set[str] = set()
+        # R3-5 (Copilot-Runde 3): ``{id: route}`` — each id is polled
+        # through EXACTLY its bound route's client; ``route=None`` is the
+        # legacy flat form (a set) which keeps the pre-R3-5
+        # every-configured-route pull. Set via the :prop:`pending_ids`
+        # property (both forms normalize), the daemon's
+        # :meth:`register_pending_ids` (the C1 submit's poll registration)
+        # or :meth:`FederationDaemon._refresh_result_polls` (the per-cycle
+        # index-driven registration) — minimal T-095 contract; the full
+        # poll loop is T-096.
+        self._pending_ids: dict[str, str | None] = {}
         # Optional injected httpx transport (MockTransport in tests).
         self._mock_transport: httpx.BaseTransport | None = None
         # T-118 routed mode. ``route_config`` maps a full route
@@ -174,6 +196,45 @@ class HttpTransport(Transport):
         if self._client is None:
             raise RuntimeError("HttpTransport not connected — call connect() first")
         return self._client
+
+    # ------------------------------------------------------------------ #
+    # R3-5: the poll list (id → route binding)
+    # ------------------------------------------------------------------ #
+    @property
+    def pending_ids(self) -> dict[str, str | None]:
+        """The poll list — ``{id: route}`` (``None`` = the legacy flat form:
+        that id is pulled through EVERY configured route as before R3-5;
+        a route string binds the id to exactly that route's client)."""
+        return self._pending_ids
+
+    @pending_ids.setter
+    def pending_ids(self, value: Any) -> None:
+        self._pending_ids = self._normalize_pending(value)
+
+    @staticmethod
+    def _normalize_pending(value: Any) -> dict[str, str | None]:
+        if value is None:
+            return {}
+        if isinstance(value, dict):
+            return {
+                str(mid): (None if route is None else str(route))
+                for mid, route in value.items()
+            }
+        if isinstance(value, (set, frozenset, list, tuple)):
+            return {str(mid): None for mid in value}
+        raise TypeError("pending_ids: a set (flat form) or a {id: route} dict")
+
+    def register_pending_ids(
+        self, mapping: dict[str, str | None]
+    ) -> None:
+        """R3-5 (c): merge/overwrite id→route poll bindings.
+
+        The daemon's submit-time poll registration: the origin's stage id
+        becomes a routable poll id the moment its result-return correlation
+        is recorded. Existing bindings for OTHER ids (and the legacy flat
+        entries) stay untouched."""
+        for mid, route in mapping.items():
+            self._pending_ids[str(mid)] = None if route is None else str(route)
 
     def _client_for_route(self, route: str) -> httpx.Client | None:
         """Resolve the client for one outbox file's route (T-118 routed mode).
@@ -478,7 +539,20 @@ class HttpTransport(Transport):
         endpoint/format semantics — ``GET /fed/v1/results/{id}``, 404 →
         not ready (None), other non-200 → logged skip, non-JSON → logged
         skip, else the atomic inbox write. Returns the written id.
+
+        R3-5 (a): the REMOTE controls the body's ``message_id`` (only the
+        FALLBACK is our own generated pending id) — and either lands in a
+        LOCAL file name. Outside the admitted message-id class (no leading
+        dot, no separator, no ``..`` — the listener's F1 rule) an id is
+        rejected BEFORE any write: the peer-supplied id writes NOTHING (a
+        warning + None), and an unsafe pending id is never even requested.
         """
+        if not _safe_message_id(mid):
+            log.warning(
+                "RESULT_POLL unsafe pending id %r — not requested, nothing written",
+                mid,
+            )
+            return None
         try:
             resp = client.get(f"{RESULTS_PATH}/{mid}")
         except httpx.HTTPError as e:
@@ -496,16 +570,25 @@ class HttpTransport(Transport):
         except json.JSONDecodeError as e:
             log.warning("result body for %s not JSON: %s", mid, e)
             return None
-        # Use the message_id from the body if present, else the polled id.
+        # Use the message_id from the body if present, else the polled id —
+        # R3-5 (a): sanitized either way; the peer's id is untrusted input.
         written_id = body.get("message_id", mid)
+        written_id = "" if written_id is None else str(written_id)
+        if not _safe_message_id(written_id):
+            log.warning(
+                "RESULT_POLL unsafe message_id %r from the peer (polled %s) "
+                "— rejected, nothing written",
+                written_id, mid,
+            )
+            return None
         _atomic_write_json(inbox_dir / f"{written_id}.json", body)
         return written_id
 
     def sync_inbox(self, inbox_dir: Path) -> list[str]:
         """Poll pending remote task results and write any as inbox files.
 
-        Minimal T-095 contract: iterate ``self.pending_ids``, GET
-        ``/fed/v1/results/{id}``, and on 200 write the body as an inbox
+        Minimal T-095 contract: iterate the poll list (``pending_ids``),
+        GET ``/fed/v1/results/{id}``, and on 200 write the body as an inbox
         file atomically. 404 → skip (not ready yet). Returns the ids newly
         written.
 
@@ -517,16 +600,36 @@ class HttpTransport(Transport):
         (e.g. the B2 plaintext-http:// denial) is skipped with a warning,
         like the routed ``sync_outbox``. Legacy mode (``connect()``) is
         unchanged.
+
+        R3-5 (Copilot-Runde 3): the poll list is ROUTE-SCOPED — a bound id
+        (``pending_ids[id]`` = a route) is pulled through exactly its own
+        route's client, never across foreign routes (the legacy flat
+        ``None`` entries keep the every-route pull). An EMPTY poll list (or
+        an empty route map — the tokenless node) answers ``[]`` quietly
+        before any client is built or required.
         """
         inbox_dir = Path(inbox_dir)
         inbox_dir.mkdir(parents=True, exist_ok=True)
         new_ids: list[str] = []
+        pending = dict(self._pending_ids)
+        if not pending:
+            log.info("sync_inbox: nothing pending to poll")
+            return []
         if self.route_config is not None:
+            routes = sorted(self.route_config)
+            if not routes:
+                # R3-5 (d): the tokenless-all case — an EMPTY route map has
+                # no channel to pull through; never build a client.
+                log.info(
+                    "sync_inbox: no configured routes (empty route map) — "
+                    "nothing to poll"
+                )
+                return []
             clients = {
                 route: self._client_for_route(route)
-                for route in sorted(self.route_config)
+                for route in routes
             }
-            for route in sorted(self.route_config):
+            for route in routes:
                 client = clients[route]
                 if client is None:
                     log.warning(
@@ -535,13 +638,18 @@ class HttpTransport(Transport):
                         route,
                     )
                     continue
-                for mid in sorted(self.pending_ids):
+                for mid in sorted(pending):
+                    bound = pending[mid]
+                    # R3-5 (b): route-bound ids poll ONLY their route; the
+                    # legacy flat (None) entries keep the every-route pull.
+                    if bound is not None and bound != route:
+                        continue
                     written = self._poll_one(client, mid, inbox_dir)
                     if written is not None and written not in new_ids:
                         new_ids.append(written)
             return new_ids
         client = self._require_client()
-        for mid in sorted(self.pending_ids):
+        for mid in sorted(pending):
             written = self._poll_one(client, mid, inbox_dir)
             if written is not None:
                 new_ids.append(written)
