@@ -76,6 +76,7 @@ from typing import Any
 
 from federation.fairuse import parse_grant
 from federation.index import MetadataIndex
+from federation.lifecycle import emit_event
 from federation.namespace import (  # noqa: F401 — the import path's namespacing surface (T-117)
     is_namespaced,
     namespaced,
@@ -208,6 +209,41 @@ class ExchangeManager:
                 envelope.get("message_id"), origin_peer, cluster_id,
             )
             return "rejected"
+        # D1 (Copilot-Runde 2): catalog attribution by the VERIFIED peer
+        # fingerprint. A v2-sealed exchange arrives with the sender_fp the
+        # arrival layer verified (listener stamp or the daemon's transport-
+        # inbox decrypt); the claimed catalog cluster must be the pairing
+        # that fingerprint is bound to — otherwise any peer could write the
+        # capability catalog of a cluster it is NOT. No store write, no
+        # dedupe pollution, one loud event.
+        #
+        # Legacy plaintext exchanges (no verified stamp — no seal exists)
+        # keep the documented sender-supplied attribution: the weaker
+        # pre-D1 mode, closed for every exchange that travels sealed.
+        sender_fp = str(envelope.get("_sender_fp") or "")
+        if sender_fp:
+            try:
+                bound = {
+                    str(r.get("cluster_id") or "")
+                    for r in self.index.pairings_by_fingerprint(sender_fp)
+                }
+            except Exception:  # noqa: BLE001 — a store failure degrades to unbound
+                bound = set()
+            if cluster_id not in bound:
+                log.warning(
+                    "EXCHANGE_REJECTED message_id=%s reason=unbound-cluster-"
+                    "claim cluster=%s fp=%s — the claimed catalog cluster is "
+                    "not bound to the verified fingerprint; nothing applied",
+                    envelope.get("message_id"), cluster_id, sender_fp,
+                )
+                emit_event(
+                    "MESSAGE_REJECTED",
+                    message_id=str(envelope.get("message_id") or ""),
+                    reason="unbound-cluster-claim",
+                    cluster=cluster_id,
+                    fingerprint=sender_fp,
+                )
+                return "rejected"
         offers = payload.get("offers") or []
         subscriptions = payload.get("subscriptions") or []
         routes = payload.get("routes") or []
