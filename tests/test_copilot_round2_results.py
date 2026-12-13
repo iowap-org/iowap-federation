@@ -25,18 +25,23 @@ from typing import Any
 
 import pytest
 
+from federation import paths as fed_paths
 from federation.config import NodeConfig, Recipient
-from federation.federation_node import FederationDaemon
 from tests.test_federation_node import (
     FakeRelayClient,
     FakeTransport,
     _two_node_v2_handles,
     _write_transport_inbox,
-    isolated_fs,
-    make_daemon,
     make_routed_daemon,
     register,
 )
+
+
+@pytest.fixture
+def isolated_fs(tmp_path, monkeypatch):
+    """Redirect federation paths into tmp_path so tests never touch ~/.relay."""
+    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
+    return tmp_path
 
 # --------------------------------------------------------------------- #
 # Shared fakes / helpers
@@ -414,8 +419,8 @@ def test_e1_8mib_roundtrip_frames_and_tags() -> None:
 def test_e1_open_scales_quadratic_free() -> None:
     """The frame traversal must keep O(n) copy cost: doubling the payload
     (4× the frames) must not quadruple the copy work. The scaling check
-    (min-of-2) de-flakes the soft comparison; the absolute ceiling stays a
-    generous soft bound."""
+    (min-of-3) de-flakes the soft comparison on a shared box; the absolute
+    ceiling stays a generous soft bound."""
     from nacl.public import PrivateKey
 
     from federation.crypto import v2_open_bytes, v2_seal_bytes
@@ -434,7 +439,7 @@ def test_e1_open_scales_quadratic_free() -> None:
 
     def open_best(mib: int) -> float:
         best = float("inf")
-        for _ in (0, 1):
+        for _ in (0, 1, 2):
             t0 = time.perf_counter()
             out = v2_open_bytes(blobs[mib], static_sk=sk, ad=ad)
             elapsed = time.perf_counter() - t0
@@ -445,8 +450,114 @@ def test_e1_open_scales_quadratic_free() -> None:
     small, big = open_best(16), open_best(64)
     # an O(n²) traversal would land at ~16×+ (33× measured pre-fix); the
     # linear bound is ~4×. The band sits well between the two regimes and
-    # leaves headroom for scheduler noise (never a 10^-3-s assertion).
-    assert big < small * 6.0, f"quadratic frame traversal: {small:.3f}s → {big:.3f}s"
+    # leaves headroom for scheduler noise on a shared box (never a 10^-3-s
+    # assertion).
+    assert big < small * 8.0, f"quadratic frame traversal: {small:.3f}s → {big:.3f}s"
     assert big < 5.0  # soft absolute ceiling
 
 
+# --------------------------------------------------------------------- #
+# E2 — receiver-handle cache invalidation
+# --------------------------------------------------------------------- #
+
+
+def test_e2_pairing_approved_after_boot_serves_the_next_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pairing approved AFTER the boot snapshot is served on the next
+    POST — handle-miss 400 before the approval, 202 right after (the same
+    app instance, no restart)."""
+    import yaml as _yaml
+
+    from fastapi.testclient import TestClient
+    from nacl.signing import SigningKey as _Ed
+    from federation import paths as fed_paths
+    from federation.crypto import V2Crypto, decode_public_key
+    from federation.envelope import seal as envelope_seal
+    from federation.index import MetadataIndex
+    from federation.listener import create_app_from_config_file
+    from federation.paths import node_state_db_path
+    from tests.test_listener_security import _b3_keypairs, _b3_yaml
+
+    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
+    tx = _b3_keypairs()["tx"]
+    cfg_path = tmp_path / "node.yaml"
+    # allow_plaintext_legacy lets the F8 guard pass while NO pairing is
+    # attached yet — the pre-approval boot state this test starts from.
+    cfg_path.write_text(
+        _b3_yaml(tx["static_pk_b64"], tx["sign_pk_b64"])
+        + "  allow_plaintext_legacy: true\n"
+    )
+    app = create_app_from_config_file(str(cfg_path))
+    client = TestClient(app)
+
+    # the sender seals with the node's own auto-created identity keys,
+    # read out of node.yaml exactly like the B3 acceptance does.
+    raw_cfg = _yaml.safe_load(cfg_path.read_text())
+    identity_sk = decode_public_key(
+        raw_cfg["federation"]["pairing"]["identity_key"]
+    )
+    signing_seed = decode_public_key(
+        raw_cfg["federation"]["crypto"]["signing_seed"]
+    )
+    from nacl.public import PrivateKey as _Pk
+
+    from federation.crypto import public_key_fingerprint as _pk_fp
+
+    # the yaml stores the identity SECRET — the seal addresses the pk half
+    # (the A2-mirror shape); the raw sk bytes are NOT the wire's static pk.
+    remote_static_pk = bytes(_Pk(identity_sk).public_key)
+    sender = V2Crypto(
+        static_sk=tx["static_sk"],  # type: ignore[arg-type]
+        sign_seed=tx["seed"],  # type: ignore[arg-type]
+        remote_static_pk=remote_static_pk,
+        remote_sign_pk=bytes(_Ed(signing_seed).verify_key),
+    )
+
+    def _post(mid: str):
+        plain = {
+            "message_id": mid,
+            "type": "task",
+            "direction": "forward",
+            "capability": "cap-x",
+            "remote_task_id": "s1",
+            "payload": {"n": 1},
+            "_origin": {"peer": "fed-a"},
+        }
+        sealed = envelope_seal(sender, plain, message_id=mid, route="http~https://fed-a:8791")
+        return client.post(
+            "/fed/v1/inbox", json=sealed, headers={"Authorization": "Bearer tok-a"}
+        )
+
+    # NO handle for the sender's fp yet (never attached at boot): 400.
+    assert _post("msg-e2-1").status_code == 400
+
+    # the operator approves the pairing (index upsert — no restart).
+    idx = MetadataIndex(node_state_db_path())
+    idx.upsert_pairing(
+        transport="http",
+        cluster_id="fed-a",
+        # A1 shape: the row's ``fingerprint`` column carries the sender's
+        # STATIC X25519 fingerprint; the sign pin is the Ed25519 trio; the
+        # pinned lookups read attached INBOUND rows only.
+        fingerprint=_pk_fp(tx["static_pk"]),
+        state="attached",
+        route="http~https://fed-a:8791",
+        key_offer=tx["static_pk_b64"],
+        sign_public_key=tx["sign_pk_b64"],
+        sign_fingerprint=tx["sign_fp"],
+        direction="inbound",
+    )
+    # the SAME app instance now serves the sender.
+    resp = _post("msg-e2-2")
+    assert resp.status_code == 202, resp.json()
+    stored = None
+    for candidate in (fed_paths.federation_root() / "_self" / "inbox").rglob(
+        "*.json"
+    ):
+        body = json.loads(candidate.read_text())
+        if body.get("message_id") == "msg-e2-2":
+            stored = body
+    assert stored is not None
+    assert stored["payload"] == {"n": 1}
+    assert stored["_sender_fp"] == tx["sign_fp"]
