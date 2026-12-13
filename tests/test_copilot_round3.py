@@ -906,3 +906,83 @@ def test_r3_7_gate_script_verdict_binds_the_exact_comment_at_the_head(
 
         monkeypatch.setattr(rg, "_issue_comments", only)
         assert rg.verdict(3) == "", cid
+
+
+# ---------------------------------------------------------------------------
+# R3-6 — the clean first boot: dict mode without peering, refuse with it
+# ---------------------------------------------------------------------------
+def test_r3_6_clean_first_boot_without_peering_boots_dict_mode(
+    isolated_fs: Path, tmp_path: Path
+) -> None:
+    """R3-6: a completely empty pairing DB with NO configured peering
+    (``federation.recipients`` empty) is a legal HANDSHAKE-ONLY boot —
+    the daemon entry must not refuse, and the body gate must ride the
+    A5 close (dict mode, not the legacy crypto-less ``None``): a plain
+    task is a 400, only the pairing hello is accepted."""
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+    from nacl.public import PrivateKey as _X25519
+
+    from federation.crypto import encode_public_key, public_key_fingerprint
+    from federation.listener import create_app_from_config_file
+
+    cfg_path = tmp_path / "node.yaml"
+    cfg_path.write_text(
+        "node_name: fed-b\n" "federation:\n" "  listener_token: tok-r36\n"
+    )  # no recipients — the clean first start
+    app = create_app_from_config_file(str(cfg_path))  # must not raise
+    state = app.state.fed
+    assert state["crypto"] == {}  # dict mode — never the pre-T-101 None
+
+    client = TestClient(app)
+    auth = {"Authorization": "Bearer tok-r36"}
+    # handshake-only: the pairing hello rides plaintext (W2) ...
+    pk = _X25519.generate()
+    hello = {
+        "message_id": "r36-hello-1",
+        "type": "handshake",
+        "direction": "handshake",
+        "capability": "",
+        "created_at": datetime.now(UTC).isoformat(),
+        "payload": {
+            "cluster_id": "fed-a",
+            "fingerprint": public_key_fingerprint(bytes(pk.public_key)),
+            "key_offer": encode_public_key(bytes(pk.public_key)),
+        },
+        "route": "http~https://fed-a:8791",
+    }
+    r = client.post("/fed/v1/inbox", json=hello, headers=auth)
+    assert r.status_code == 202, r.json()
+    assert (tmp_path / "federation" / "_self" / "inbox" / "r36-hello-1.json").exists()
+    # ... while the plaintext TASK stays closed (the A5 close, 400):
+    task = {
+        "message_id": "r36-plain-1",
+        "type": "task",
+        "direction": "forward",
+        "capability": "image.gen",
+        "created_at": datetime.now(UTC).isoformat(),
+        "payload": {"prompt": "hi"},
+    }
+    r2 = client.post("/fed/v1/inbox", json=task, headers=auth)
+    assert r2.status_code == 400, r2.json()
+    assert "plaintext-closed" in r2.json()["detail"]
+    assert not any((tmp_path / "federation" / "_self" / "inbox").glob("r36-plain*"))
+
+
+def test_r3_6_peering_configured_empty_db_still_refuses(
+    isolated_fs: Path, tmp_path: Path
+) -> None:
+    """R3-6 control (the F8 rule stays, the config's view): peering is
+    configured (``federation.recipients`` non-empty) with a COMPLETELY
+    empty pairing DB — nothing attached, nothing pending — so the
+    daemon entry refuses to boot (no silent plaintext task processing
+    against configured peers)."""
+    from federation.listener import create_app_from_config_file
+    from tests.test_listener_security import _b3_keypairs, _b3_yaml
+
+    tx = _b3_keypairs()["tx"]
+    cfg_path = tmp_path / "node.yaml"
+    cfg_path.write_text(_b3_yaml(tx["static_pk_b64"], tx["sign_pk_b64"]))
+    with pytest.raises(RuntimeError, match="F8 fail-closed"):
+        create_app_from_config_file(str(cfg_path))

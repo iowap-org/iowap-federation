@@ -1199,14 +1199,21 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
     handles = make_listener_crypto_handles(
         pairing, local_sk=identity_sk, sign_seed=signing_seed
     )
-    # A5 (Copilot-Runde 2): the refuse fires only when NOTHING is attached
-    # AND NOTHING is pending. A pending pairing is a legal handshake-only
-    # boot — the first hello rides plaintext, the attach follows and the
-    # E2 refresh serves the real handles. Boot it in DICT mode (empty
-    # handle map): the body gate stays fail-closed (plaintext tasks → 400
-    # plaintext-closed; a v2 miss → E2 refresh) while handshake-only
-    # boots — and attached-but-unpinned pairings — keep the listener alive.
-    crypto_arg: dict[str, Any] | None = handles or None
+    # A5 (Copilot-Runde 2) + R3-6 (Copilot-Runde 3): the entry ALWAYS
+    # boots in DICT mode — an empty handle map is the fail-closed body
+    # gate (plaintext tasks → 400 plaintext-closed; a v2 miss → E2
+    # refresh) while handshake-only boots — the first hello rides
+    # plaintext, the attach follows and the E2 refresh serves the real
+    # handles — and attached-but-unpinned pairings keep the listener
+    # alive. The legacy ``None`` (pre-T-101 crypto-less listener) only
+    # ever comes from ``create_listener_app``'s default, never from this
+    # daemon entry: a completely EMPTY pairing DB (the clean first
+    # start, before any pairing row or outbound offer record exists)
+    # must stay bootable, its body gate closed. The refuse below fires
+    # ONLY for a peering config (recipients non-empty) with NOTHING
+    # attached AND NOTHING pending (F8: the node could not serve any of
+    # its configured peers — no silent plaintext task processing).
+    crypto_arg: dict[str, Any] = handles
     if config.recipients and not handles and not config.allow_plaintext_legacy:
         rows = [
             row
@@ -1224,8 +1231,6 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
                 "(handshake) or set federation.allow_plaintext_legacy: true "
                 "to explicitly run pre-T-101."
             )
-
-        crypto_arg = {}
 
     return create_listener_app(
         config,
