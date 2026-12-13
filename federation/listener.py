@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -72,12 +73,65 @@ log = logging.getLogger("federation.listener")
 # Header name for the bearer token. Stored as ``str | None``.
 _AUTH = "Authorization"
 
+# F1 (security review 2026-12-13): the ``message_id`` is a filename
+# component on the inbox write (``<message_id>.json``) and a lookup key on
+# the ack/results endpoints — a crafted id (``..``, a leading dot, a
+# separator) must never leak out of these roles. The admitted alphabet is
+# exactly what the wire uses in practice (uuid4, dots, dashes, underscores,
+# ≤128 bytes — the same bound :class:`SizeGuard.check_envelope` asserts);
+# the write site keeps its own containment belt (:func:`_assert_write_under`).
+_MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+
+
 # F-04 groundwork (kept deliberately small): an authenticated peer can POST
 # an unbounded stream of unique ``message_id``s — every accepted POST writes
 # one file. The daemon drains this directory, but while consumption is slow
 # (or broken) the backlog must not grow until the disk fills. The cap sheds
 # the *oldest* backlog files: a bounded, rotating inbox.
 INBOX_MAX_FILES = 1000
+
+
+def _validate_message_id(mid: str) -> None:
+    """Reject a ``message_id`` that would escape its naming role.
+
+    Raises ``HTTP 400`` for anything outside ``^[A-Za-z0-9_][A-Za-z0-9._-]
+    {0,127}$`` with no ``..`` inside — no leading dot, no separator, no
+    traversal. Applied on every envelope/message id that reaches a
+    filesystem or store path: inbox write, ``POST /fed/v1/ack``, ``GET
+    /fed/v1/results/{id}``.
+    """
+    if not _MESSAGE_ID_RE.match(mid) or ".." in mid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"invalid message_id {mid!r}: allowed are up to 128 chars "
+                "of [A-Za-z0-9_][A-Za-z0-9._-] without a leading dot or '..'"
+            ),
+        )
+
+
+def _assert_write_under(inbox_dir: Path, name: str) -> Path:
+    """Belt-and-braces path containment for the inbox write (F1).
+
+    The ``message_id`` validator (F1) already keeps ids separator-free;
+    this belt keeps the write honest regardless: the resolved target must
+    stay under the resolved inbox directory (symlink/hardlink games and
+    any future caller bug included). Raises ``HTTP 400`` (rejected, not
+    stored) on the first escaping attempt.
+    """
+    root = Path(inbox_dir).resolve()
+    resolved = (Path(inbox_dir) / name).resolve()
+    if resolved != root and root not in resolved.parents:
+        log.error(
+            "MESSAGE_PATH_ESCAPE inbox=%s target=%s — write refused",
+            inbox_dir,
+            resolved,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="message path escapes the inbox directory",
+        )
+    return Path(inbox_dir) / name
 
 
 def _bearer(authorization: str | None) -> str | None:
@@ -326,6 +380,7 @@ def create_listener_app(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"decrypt failed: {e}",
                 ) from e
+            _validate_message_id(str(header["message_id"]))
             emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
             return inner, header["message_id"]
         # Heuristic: a v1 ciphertext envelope carries ``ciphertext`` +
@@ -362,6 +417,7 @@ def create_listener_app(
                 "(no forward secrecy, unsigned meta)",
                 header["message_id"],
             )
+            _validate_message_id(str(header["message_id"]))
             emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
             return inner, header["message_id"]
         # Plaintext fallback (CLOSED — T-111, M4/N3): a plaintext body is
@@ -384,6 +440,7 @@ def create_listener_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="envelope.message_id is required",
             )
+        _validate_message_id(message_id)
         return raw, message_id
 
     # ------------------------------------------------------------------ #
@@ -434,8 +491,17 @@ def create_listener_app(
 
         # Write the *plaintext* envelope to the inbox so the daemon's
         # inbox processor does not need to know about crypto. The body on
-        # disk is the canonical inner envelope.
-        dest = Path(state["inbox_dir"]) / f"{message_id}.json"
+        # disk is the canonical inner envelope. F1: the write target is
+        # belt-checked (containment) on top of the id validator.
+        try:
+            dest = _assert_write_under(
+                Path(state["inbox_dir"]), f"{message_id}.json"
+            )
+        except HTTPException:
+            emit_event(
+                "MESSAGE_REJECTED", message_id=message_id, reason="path-escape"
+            )
+            raise
         payload_bytes = json.dumps(envelope, sort_keys=True).encode("utf-8")
         atomic_write_bytes(dest, payload_bytes)
         # F-04 groundwork: bound the durable backlog after every accepted
@@ -493,6 +559,8 @@ def create_listener_app(
     @app.get("/fed/v1/results/{message_id}")
     async def get_results(message_id: str, authorization: str | None = Header(None)):
         _check_auth(authorization)
+        # F1: the id is a store lookup key — validate before any query.
+        _validate_message_id(message_id)
         # T-249: a result the daemon persisted (it arrived with no open
         # stage) is served here — by its own message_id, or, as the
         # originator's view, by the stage id it correlates on (the
@@ -539,6 +607,8 @@ def create_listener_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=str(e),
             ) from e
+        # F1: the ack body's id is a ledger/free key — same validator.
+        _validate_message_id(message_id)
         resp = state["receiver_ack"].record(message_id, ack_status)
         log.info(
             "ACK_RECEIVED message_id=%s status=%s", message_id, ack_status
