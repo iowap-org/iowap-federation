@@ -407,3 +407,78 @@ class TestB2ParallelInbound:
             or node.index.fairuse_window_count(
                 "fed-b", "ghost.cap", day_window_key(),
             ) == 0
+
+
+# --------------------------------------------------------------------- #
+# B3 — reservations survive the policy rebuild (fairuse.py:683)
+# --------------------------------------------------------------------- #
+
+
+class TestB3RebuildCarriesReservations:
+    def test_rebuild_carries_in_flight_and_stale_release_reaches_new_policy(
+        self,
+    ) -> None:
+        reg = FairUseRegistry(enforce=True)
+        policy = reg.for_cap("fed-b", "image.mflux", limits={"max_parallel": 1})
+        assert policy.claim() is True
+
+        # limit drift during the running stage: the policy is rebuilt ...
+        rebuilt = reg.for_cap(
+            "fed-b", "image.mflux", limits={"max_parallel": 3},
+        )
+        assert rebuilt is not policy
+        # ... and the in-flight count travels with the grant key
+        assert rebuilt.in_flight == 1
+        assert rebuilt.limits_sig == (0, 50, 3)
+
+        # the stale (pre-rebuild) reference still releases the NEW policy
+        assert policy.release() == 0
+        assert rebuilt.in_flight == 0
+        assert policy.in_flight == 1  # the old object keeps its snapshot
+
+    def test_parallel_never_exceeds_cap_across_limit_drifts(self) -> None:
+        """Property: while limits drift during running stages, parallel
+        usage never exceeds the capacity a work item was admitted under —
+        the carried count fills the new (smaller) cap until drained."""
+        reg = FairUseRegistry(enforce=True)
+        policies: list[FairUse] = []
+
+        first = reg.for_cap("fed-b", "image.mflux", limits={"max_parallel": 1})
+        assert first.claim() is True
+        policies.append(first)
+
+        # drift UP: the carried count stays and the wider cap admits one more
+        wider = reg.for_cap("fed-b", "image.mflux", limits={"max_parallel": 3})
+        assert wider.in_flight == 1
+        assert wider.claim() is True
+        assert wider.in_flight == 2
+        policies.append(wider)
+
+        # drift DOWN while 2 stages are in flight: admissions are gated —
+        # the new cap 1 rejects new claims (the carried work drains first)
+        narrower = reg.for_cap(
+            "fed-b", "image.mflux", limits={"max_parallel": 1},
+        )
+        assert narrower.in_flight == 2
+        assert narrower.can_claim() is False
+        assert narrower.claim() is False
+        assert narrower.in_flight == 2
+
+        # both release paths (one stale, the current) drain the SAME policy
+        assert policies[0].release() == 1
+        assert narrower.in_flight == 1  # released on the CURRENT policy
+        assert narrower.release() == 0
+        assert narrower.can_claim() is True
+
+        # a third rebuild starts from the drained position — nothing leaked
+        drained = reg.for_cap("fed-b", "image.mflux", limits={"max_daily": 9})
+        assert drained.in_flight == 0
+
+    def test_rebuild_without_running_stages_starts_at_zero(self) -> None:
+        reg = FairUseRegistry(enforce=True)
+        policy = reg.for_cap("fed-b", "image.mflux", limits={"max_parallel": 2})
+        rebuilt = reg.for_cap("fed-b", "image.mflux", limits={"max_daily": 5})
+        assert rebuilt.in_flight == 0
+        assert rebuilt.max_daily == 5
+        assert rebuilt.max_parallel == 2
+        assert rebuilt is not policy

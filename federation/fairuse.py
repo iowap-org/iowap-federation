@@ -261,6 +261,12 @@ class FairUse:
         self._clock = clock or _utcnow
         self._lock = threading.Lock()
         self._in_flight = 0
+        # B3 (Copilot #5): when the registry rebuilds this policy (limit
+        # drift), the in-flight reservations travel — the new object starts
+        # at this counter's position and THIS object's release path
+        # delegates to the successor, so a stale stage binding releases the
+        # rebuilt policy.
+        self._successor: FairUse | None = None
         # T-121: one budget store — state.db when wired, in-process
         # counters otherwise (never a JSON file).
         self._counters = counters if counters is not None else MemoryFairUseCounters()
@@ -401,7 +407,15 @@ class FairUse:
         Decrements the in-flight counter, never below 0. Returns the new
         in-flight count. Does **not** refund the budget — a forwarded task
         still counts toward the day's budget even if it failed fast.
+
+        B3 (Copilot #5): when this policy was rebuilt since the stage
+        captured its reference, the release reaches the REBUILT policy —
+        the reservations traveled with the grant key and the counter that
+        matters lives on the successor.
         """
+        successor = self._successor
+        if successor is not None:
+            return successor.release()
         with self._lock:
             if self._in_flight > 0:
                 self._in_flight -= 1
@@ -675,6 +689,7 @@ class FairUseRegistry:
         self, key: tuple[str, str], limits: dict[str, Any] | None
     ) -> FairUse:
         cluster, capability = key
+        previous = self._policies.get(key)
         kwargs = self._limit_policy_kwargs(limits)
         policy = FairUse(
             capability,
@@ -683,6 +698,18 @@ class FairUseRegistry:
             counters=self._counters,
             **kwargs,
         )
+        if previous is not None:
+            # B3 (Copilot #5): the rebuild must not drop the running
+            # stages' reservations. The in-flight count travels with the
+            # grant key — the new policy starts exactly at the old
+            # counter's position and the old object's release path
+            # delegates to the new one (a stale stage binding releases the
+            # rebuilt policy, never a phantom counter).
+            with previous._lock:
+                carried = previous._in_flight
+            with policy._lock:
+                policy._in_flight = carried
+            previous._successor = policy
         self._policies[key] = policy
         return policy
 
