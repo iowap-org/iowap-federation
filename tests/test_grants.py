@@ -432,6 +432,24 @@ def test_milestone_grants_and_bilateral_fair_use(isolated_fs: Path) -> None:
     # the queued entry from step 3 was NOT silently dropped by the drift
     assert consumer.daemon.limit_queue.snapshot().get("fed-a:image.mflux") == 1
 
+    # --- 4b: the rebuild carried the open reservations (B2/B3) — the two
+    # stages forwarded in step 2 still hold their parallel slots on the
+    # successor policy (the in-flight count travels, it is not reset), so
+    # the queued demand stays held until one of the stages completes. The
+    # reply leg frees its slot.
+    pol = consumer.fairuse.for_cap("fed-a", "image.mflux")
+    assert pol is not None and pol.in_flight == 2
+    reply = inbox_task(isolated_fs, {
+        "message_id": "ns-rep-1", "type": "result", "direction": "reply",
+        "capability": "federation:fed-a:image.mflux",
+        "remote_task_id": "s-http",
+        "payload": {"output": "ok"},
+        "_origin": {"peer": "fed-a"},
+    })
+    assert consumer.daemon._process_inbox_file("_self", reply) == "completed"
+    pol = consumer.fairuse.for_cap("fed-a", "image.mflux")
+    assert pol is not None and pol.in_flight == 1
+
     # --- 5: after the minute rolls, the tightened grant lets the queue ---- #
     #       entry's demand through again; the daily budget keeps counting.
     clock.advance(minutes=1)
