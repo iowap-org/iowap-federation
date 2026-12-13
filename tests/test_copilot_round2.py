@@ -309,6 +309,170 @@ def test_a3_routed_sync_inbox_no_pending_and_denied_only_route_is_quiet(
 
 
 # ---------------------------------------------------------------------------
+# A4 — shared-drain sealed v2: receiver handles by sender_fp, never a delete
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def _round2_fs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect the federation paths into tmp_path (the isolated_fs base)."""
+    from federation import paths as fed_paths
+
+    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def _fake_client():
+    from tests.test_federation_node import FakeRelayClient
+
+    return FakeRelayClient()
+
+
+@pytest.fixture
+def _fed_cfg():
+    """A peered fed-node config; the image.gen instance is exposed (B1)."""
+    from federation.config import NodeConfig, Recipient
+
+    return NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(id="fed-b", age_recipient="", routes=("http~https://fed-b:8791",))
+        ],
+        offer=[{"capability": "image.gen", "name": "image.gen", "fed": True}],
+    )
+
+
+def _a4_write_transport_inbox(
+    fs: Path, transport: str, body: dict[str, Any]
+) -> Path:
+    """Write a file the way a shared transport delivery lands in the
+    transport tree (``<federation_root>/inbox/<transport>/``)."""
+    import json
+
+    inbox = fs / "federation" / "inbox" / transport
+    inbox.mkdir(parents=True, exist_ok=True)
+    f = inbox / f"{body['message_id']}.json"
+    f.write_text(json.dumps(body))
+    return f
+
+
+def _a4_daemon(fs, client, cfg, *, handles: "dict[str, Any] | None"):
+    """The daemon wired the way main() does (A4): index + the SAME
+    listener-side receiver handles (make_listener_crypto_handles with the
+    node's own keys), built from the same pairing source."""
+    from federation.federation_node import FederationDaemon
+    from federation.index import MetadataIndex
+    from federation.pairing import PairingManager, make_listener_crypto_handles
+    from tests.test_copilot_round2 import _round2_keys
+
+    keys = _round2_keys()
+    index = MetadataIndex(fs / "federation" / "state.db")
+    index.upsert_pairing(
+        transport="http",
+        cluster_id="fed-b",
+        fingerprint=keys["static_fp"],
+        state="attached",
+        route="http~https://fed-b:8791",
+        key_offer=keys["tx_pk_b64"],
+        sign_public_key=keys["tx_sign_b64"],
+        sign_fingerprint=keys["sign_fp"],
+        direction="inbound",
+    )
+    pairing = PairingManager(
+        cluster_id="fed-a",
+        identity_sk=keys["own_sk"],
+        index=index,
+        sign_seed=keys["own_seed"],
+    )
+    if handles is None:  # the real source, same as the listener entry
+        handles = make_listener_crypto_handles(
+            pairing, local_sk=keys["own_sk"], sign_seed=keys["own_seed"]
+        )
+    d = FederationDaemon(
+        client,
+        {"heartbeat_interval": 30},
+        fed_config=cfg,
+        forward_caps=["image.gen"],
+        base_dir=fs,
+        index=index,
+        receiver_handles=handles,
+    )
+    return d, keys
+
+
+def test_a4_shared_drain_sealed_v2_task_uses_receiver_handle_by_sender_fp(
+    _round2_fs, _fake_client, _fed_cfg
+) -> None:
+    """A sealed v2 file in a shared transport inbox cannot correlate on its
+    encrypted ``_origin`` — the drain selects the RECEIVER handle by the
+    clear ``sender_fp`` (the wire's signing fingerprint) and processes the
+    task. The old path deleted VALID work (``_cryptos['']`` miss)."""
+    from federation.envelope import build_plaintext_envelope
+    from federation.envelope import seal
+
+    from tests.test_copilot_round2 import _tx_v2_sender
+
+    d, keys = _a4_daemon(_round2_fs, _fake_client, _fed_cfg, handles=None)
+    assert keys["sign_fp"] in d._receiver_handles  # A4 architecture: by sign fp
+
+    sender = _tx_v2_sender(keys)
+    task = build_plaintext_envelope(
+        type="task", direction="forward", capability="image.gen",
+        payload={"marker": "a4"}, message_id="a4-sealed-1",
+    )
+    task["_origin"] = {"peer": "fed-b"}
+    sealed = seal(
+        sender, task, message_id="a4-sealed-1", route="http~https://fed-b:8791"
+    )
+    f = _a4_write_transport_inbox(_round2_fs, "http", sealed)
+
+    assert d._process_transport_inbox("http") == 1
+    # the drain processed it — the local task carries the plaintext payload
+    assert _fake_client.submit_calls, _fake_client.submit_calls
+    assert _fake_client.submit_calls[0][1]["marker"] == "a4"
+    assert not f.exists()  # consumed by processing, not deleted by a miss
+
+
+def test_a4_shared_drain_sealed_v2_without_handle_stays_and_quarantines(
+    _round2_fs, _fake_client, _fed_cfg, caplog
+) -> None:
+    """Without a handle the sealed file STAYS (retry — the pairing may
+    attach later); only after N=5 missed drain cycles it is moved to the
+    quarantine directory — never deleted."""
+    import json
+    import logging
+
+    from federation.envelope import build_plaintext_envelope
+    from federation.envelope import seal
+
+    from tests.test_copilot_round2 import _tx_v2_sender
+
+    d, keys = _a4_daemon(
+        _round2_fs, _fake_client, _fed_cfg, handles={}
+    )  # deliberately no receiver handles
+    sender = _tx_v2_sender(keys)
+    task = build_plaintext_envelope(
+        type="task", direction="forward", capability="image.gen",
+        payload={}, message_id="a4-sealed-nh-1",
+    )
+    task["_origin"] = {"peer": "fed-b"}
+    sealed = seal(sender, task, message_id="a4-sealed-nh-1")
+    f = _a4_write_transport_inbox(_round2_fs, "http", sealed)
+
+    with caplog.at_level(logging.ERROR, logger="federation.federation_node"):
+        for _ in range(5):
+            d._process_transport_inbox("http")
+    assert not f.exists()
+    quarantined = list(
+        (_round2_fs / "federation" / "_quarantine").glob("a4-sealed-nh-1*.json")
+    )
+    assert quarantined, "the sealed file must be quarantined, never deleted"
+    assert json.loads(quarantined[0].read_text())["sender_fp"] == keys["sign_fp"]
+    assert "INBOX_SEALED_NO_HANDLE" in caplog.text
+    assert "INBOX_QUARANTINED" in caplog.text
+    assert _fake_client.submit_calls == []  # nothing was wrongly executed
+
+
+# ---------------------------------------------------------------------------
 
 def test_a1_sign_unpinned_pairing_builds_no_v2_handle(tmp_path, caplog):
     """A row without ANY sign material (pre-T-252 remote) is skipped: no

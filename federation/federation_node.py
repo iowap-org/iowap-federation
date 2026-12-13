@@ -142,6 +142,14 @@ FED_LIMITS_FIELD = "fed_limits"
 # ``federation/_self/inbox/`` and the inbox thread drains it back (F-01).
 _SELF_REMOTE = "_self"
 
+#: A4 (Copilot review round 2): drain cycles a SEALED inbox file may stay
+#: un-decryptable while the receiver handle is missing. The pairing may
+#: attach the handle on a later boot — the file is in-flight work, never a
+#: delete. After this many missed cycles the file moves to the quarantine
+#: directory (``<federation_root>/_quarantine/``, kept, never deleted).
+SEALED_QUARANTINE_CYCLES = 5
+QUARANTINE_DIR_NAME = "_quarantine"
+
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
@@ -268,6 +276,7 @@ class FederationDaemon:
         pairing: PairingManager | None = None,       # T-113 pairing gate
         exchange: ExchangeManager | None = None,     # T-114 capability exchange
         result_store: MetadataIndex | None = None,   # T-249 async return leg
+        receiver_handles: "dict[str, V2Crypto] | None" = None,  # A4 (round 2)
     ) -> None:
         self.client = client
         self.cfg = cfg
@@ -391,6 +400,16 @@ class FederationDaemon:
         self._transports: dict[str, TransportLike] = {}
         # Per-recipient Crypto (T-101), built lazily alongside transports.
         self._cryptos: dict[str, Crypto | V2Crypto | None] = {}
+        # A4 (Copilot review round 2): receiver handles for the shared/
+        # listener-side drains keyed by the SENDER's signing fingerprint
+        # (the clear v2 ``sender_fp``) — the same map the daemon entry
+        # builds for the listener (``make_listener_crypto_handles`` with
+        # the node's own keys), same pairing source, built at daemon start.
+        self._receiver_handles: dict[str, V2Crypto] = dict(receiver_handles or {})
+        # A4: sealed inbox files whose receiver handle is still missing —
+        # file path → missed drain cycles. After SEALED_QUARANTINE_CYCLES
+        # the file is quarantined (never deleted).
+        self._sealed_retries: dict[str, int] = {}
 
         # T-114: per-recipient exchange due times (``time.monotonic``) — a
         # recipient is sent at most one exchange per interval; only a
@@ -1680,15 +1699,29 @@ class FederationDaemon:
         if _is_v2_envelope(raw):
             crypto = self._cryptos.get(scope)
             if not isinstance(crypto, V2Crypto):
-                # File looks like v2 but this scope has no v2 handle —
-                # never fall back to plaintext (M4/N3).
-                log.warning(
-                    "inbox file is a v:2 envelope but no v2 crypto for "
-                    "scope %s — skipping (the sender_fp and signing key "
-                    "pin decide, T-111)",
-                    scope or "-",
+                # A4 (Copilot review round 2): a SHARED-transport sealed
+                # file cannot name its scope — the ``_origin`` it would
+                # correlate on is ENCRYPTED, so the scope resolves empty
+                # and the per-recipient map cannot hit. The wire's clear
+                # ``sender_fp`` names the sender's signing fingerprint:
+                # pick the RECEIVER handle from the listener-side handles
+                # (one per attached pairing, same source as the daemon
+                # entry builds them — A4 architecture, ``self
+                # ._receiver_handles``). Still no handle → the caller
+                # keeps the file (in-flight work, never a delete).
+                receiver = self._receiver_handles.get(
+                    str(raw.get("sender_fp") or "")
                 )
-                return None
+                if not isinstance(receiver, V2Crypto):
+                    log.error(
+                        "INBOX_SEALED_NO_HANDLE sender_fp=%s scope=%s — no "
+                        "v2 receiver handle for this sender (the pairing "
+                        "may still attach); the file stays for a retry",
+                        str(raw.get("sender_fp") or "-"),
+                        scope or "-",
+                    )
+                    return None
+                crypto = receiver
             try:
                 inner, header = envelope_open(crypto, raw)
             except CryptoError as e:
@@ -1744,6 +1777,69 @@ class FederationDaemon:
         emit_event("MESSAGE_DECRYPTED", message_id=header["message_id"])
         return inner
 
+    def _sealed_without_receiver(self, raw: dict[str, Any], scope: str) -> bool:
+        """A4: the body is a sealed v2 envelope with NO usable receiver
+        handle — in-flight work the drain must keep (the pairing may
+        attach later). A genuine handle that FAILED to decrypt is not
+        pending (tampered/mismatched); the caller deletes those."""
+        if not _is_v2_envelope(raw):
+            return False
+        if isinstance(self._cryptos.get(scope), V2Crypto):
+            return False  # a real handle existed: the decrypt miss is final
+        return not isinstance(
+            self._receiver_handles.get(str(raw.get("sender_fp") or "")),
+            V2Crypto,
+        )
+
+    def _note_sealed_no_handle(self, path: Path) -> None:
+        """A4: count one more missed drain cycle for this sealed file.
+
+        Below the threshold: ERROR-log the pending work and keep the file.
+        At the threshold: atomic-move it into
+        ``<federation_root>/<QUARANTINE_DIR_NAME>/`` — kept for the
+        operator, never deleted. Bookkeeping resets when the file leaves
+        the inbox (consumed or moved)."""
+        key = str(path)
+        try:
+            hits = self._sealed_retries.get(key, 0) + 1
+            self._sealed_retries[key] = hits
+        except Exception:  # noqa: BLE001 — bookkeeping must never kill the drain
+            log.error("INBOX_SEALED_NO_HANDLE file=%s (retained)", path)
+            return
+        if not path.exists():
+            # consumed between cycles — the pending state is irrelevant
+            self._sealed_retries.pop(key, None)
+            return
+        if hits < SEALED_QUARANTINE_CYCLES:
+            log.error(
+                "INBOX_SEALED_NO_HANDLE file=%s cycles=%d/%d — the receiver "
+                "handle for the sender is missing; the sealed file stays "
+                "for a retry (quarantine after %d cycles)",
+                path, hits, SEALED_QUARANTINE_CYCLES, SEALED_QUARANTINE_CYCLES,
+            )
+            return
+        quarantine = federation_root() / QUARANTINE_DIR_NAME
+        try:
+            quarantine.mkdir(parents=True, exist_ok=True)
+            target = quarantine / path.name
+            suffix = 0
+            while target.exists():
+                suffix += 1
+                target = quarantine / f"{path.stem}.{suffix}{path.suffix}"
+            os.replace(path, target)
+        except OSError as exc:
+            log.error(
+                "INBOX_QUARANTINE_MOVE_FAILED file=%s: %s — retained in place",
+                path, exc,
+            )
+            return
+        self._sealed_retries.pop(key, None)
+        log.error(
+            "INBOX_QUARANTINED file=%s → %s after %d un-decryptable cycles "
+            "— moved, never deleted (the receiver handle may still arrive)",
+            path, target, SEALED_QUARANTINE_CYCLES,
+        )
+
     def _process_inbox_file(
         self, drain_scope: str | None, path: Path, *, allow_held: bool = False
     ) -> str | None:
@@ -1783,6 +1879,17 @@ class FederationDaemon:
         scope = self._correlation_scope(drain_scope, raw if isinstance(raw, dict) else {})
         envelope = self._decrypt_inbox_file(scope, raw)
         if envelope is None:
+            # A4 (Copilot review round 2): a SEALED v2 body whose receiver
+            # handle is still missing is in-flight work — the pairing may
+            # attach on a later boot. Keep the file and count the missed
+            # cycles; only after SEALED_QUARANTINE_CYCLES it moves to the
+            # quarantine directory (kept, never deleted). Every other
+            # decrypt miss keeps the delete semantics (a tampered body has
+            # a handle and is a genuine failure).
+            if isinstance(raw, dict) and self._sealed_without_receiver(raw, scope):
+                self._note_sealed_no_handle(path)
+                self._fair_held.pop(message_id_probe, None)
+                return "skipped"
             try:
                 path.unlink()
             except OSError:
@@ -3450,6 +3557,7 @@ def main(argv: list[str] | None = None) -> int:
         PairingManager,
         load_or_create_identity_key,
         load_or_create_signing_seed,
+        make_listener_crypto_handles,
         make_recipient_crypto_factory,
     )
     from federation.paths import node_state_db_path
@@ -3518,6 +3626,14 @@ def main(argv: list[str] | None = None) -> int:
             local_sk=identity_sk, pairing=pairing, sign_seed=signing_seed
         ),
         fairuse_registry=fairuse_registry,
+        # A4 (Copilot review round 2): the daemon owns the SAME receiver
+        # handles the listener entry builds — one per attached pairing,
+        # keyed by the sender's signing fingerprint (the v2 sender_fp) —
+        # so the shared-transport drain decrypts sealed files instead of
+        # deleting them on the empty-scope miss.
+        receiver_handles=make_listener_crypto_handles(
+            pairing, local_sk=identity_sk, sign_seed=signing_seed
+        ),
     )
     daemon.run()
     return 0
