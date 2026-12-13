@@ -915,3 +915,78 @@ def test_f8_escape_hatch_flag_is_configurable_from_node_yaml():
     assert off.allow_plaintext_legacy is False
 
 
+# ---------------------------------------------------------------------------
+# F9 — plaintext-HTTP transports log a loud warning (no block)
+# ---------------------------------------------------------------------------
+def test_f9_connect_warns_on_plain_http_with_token(caplog):
+    import logging
+
+    import httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    # connect() probes the discover endpoint — answer it without a socket.
+    t._mock_transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json=[])
+    )
+    with caplog.at_level(logging.WARNING, logger="federation.http"):
+        t.connect("http://127.0.0.1:9999", "sekrit-token")
+    assert "token over unencrypted http" in caplog.text
+
+
+def test_f9_routed_mode_warns_on_plain_http_target(caplog):
+    import logging
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    t.route_config = {"http~http://r": ("http://remote:8791", "tok-r")}
+    with caplog.at_level(logging.WARNING, logger="federation.http"):
+        client = t._client_for_route("http~http://r")
+    assert client is not None
+    assert "token over unencrypted http" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# F10 — bearer-token comparison is constant-time (hmac.compare_digest loop)
+# ---------------------------------------------------------------------------
+def test_f10_token_comparison_goes_through_hmac_compare_digest(
+    client, monkeypatch
+):
+    """The auth path compares candidate tokens with a constant-time
+    primitive instead of a dict lookup (the accepted map's slots must not
+    leak through timing)."""
+    import hmac as hmac_mod
+
+    from federation import listener as listener_mod
+
+    real = hmac_mod.compare_digest
+    calls: list[tuple[str, str]] = []
+
+    def spy(a, b):
+        calls.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(listener_mod.hmac, "compare_digest", spy)
+    tc, _inbox = client
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "f10-ok", "type": "task", "payload": {}},
+        headers=AUTH,
+    )
+    assert r.status_code == 202
+    assert calls, "auth must use hmac.compare_digest, not dict lookups"
+
+
+def test_f10_wrong_token_is_still_401(client):
+    """Constant-time comparison must keep rejecting unknown tokens."""
+    tc, _inbox = client
+    r = tc.post(
+        "/fed/v1/inbox",
+        json={"message_id": "f10-bad", "type": "task", "payload": {}},
+        headers={"Authorization": "Bearer not-the-token"},
+    )
+    assert r.status_code == 401
+
+

@@ -38,6 +38,7 @@ is the filesystem entry point for the daemon.
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
@@ -479,9 +480,24 @@ def create_listener_app(
     }
     app.state.fed = state
 
+    def _match_accepted_token(tok: str) -> str | None:
+        """F3/F10: constant-time token lookup over the accepted map.
+
+        The comparison loop is the only token check: a dict subscript on
+        the raw token would leak slot-position timing; the accepted map
+        must be probed with ``hmac.compare_digest`` over every entry.
+        Returns the matched token's peer id (``None`` when nothing matched
+        or the entry is one of the "not really a peer" markers, which the
+        caller reads as legacy shared mode).
+        """
+        for candidate, peer in state["accepted_tokens"].items():
+            if hmac.compare_digest(tok, candidate):
+                return peer
+        return None
+
     def _check_auth(authorization: str | None) -> None:
         tok = _bearer(authorization)
-        if not tok or tok not in state["accepted_tokens"]:
+        if not tok or _match_accepted_token(tok) is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="invalid or missing bearer token",
@@ -497,7 +513,7 @@ def create_listener_app(
         tok = _bearer(authorization)
         if not tok:
             return None
-        peer = state["accepted_tokens"].get(tok)
+        peer = _match_accepted_token(tok)
         if peer in (None, _LISTENER_PEER_ID, _LEGACY_PEER_ID):
             return None
         return peer

@@ -114,6 +114,16 @@ class HttpTransport(Transport):
             raise ValueError("connect: url must be non-empty")
         if not token:
             raise ValueError("connect: token must be non-empty")
+        # F9 (security review 2026-12-13): a bearer token over plain http
+        # rides the wire unencrypted. This is config, not a runtime
+        # downgrade — keep it working, but say it out loud.
+        if url.lower().startswith("http://"):
+            log.warning(
+                "FED_HTTP_PLAINTEXT: bearer token over unencrypted http "
+                "(target=%s) — move the pairing to https:// or an "
+                "encrypted transport",
+                url,
+            )
         self._url = url.rstrip("/")
         self._token = token
         headers = {"Authorization": f"Bearer {token}"}
@@ -164,6 +174,15 @@ class HttpTransport(Transport):
                 return None
             if route not in self._routed_clients:
                 target, token = self.route_config[route]
+                # F9: same loud warning for the routed mode's per-token
+                # clients (config chooses plaintext on purpose — warn).
+                if token and target.lower().startswith("http://"):
+                    log.warning(
+                        "FED_HTTP_PLAINTEXT: bearer token over unencrypted "
+                        "http (route=%s target=%s) — move the pairing to "
+                        "https:// or an encrypted transport",
+                        route, target,
+                    )
                 self._routed_clients[route] = httpx.Client(
                     base_url=target.rstrip("/"),
                     headers={"Authorization": f"Bearer {token}"},
