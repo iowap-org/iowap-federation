@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi import HTTPException
@@ -1014,8 +1015,6 @@ def _b3_yaml(r_static_b64: str, r_sign_b64: str) -> str:
 
 
 def _b3_keypairs() -> "dict[str, dict[str, Any]]":
-    from typing import Any  # noqa: F401 — annotation only
-
     from nacl.public import PrivateKey as _X25519
     from nacl.signing import SigningKey as _Ed
     from federation.crypto import encode_public_key, public_key_fingerprint
