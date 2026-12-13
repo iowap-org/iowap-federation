@@ -361,3 +361,92 @@ def test_d1_transport_inbox_decrypt_stamps_the_verified_fingerprint(
     assert inner["_sender_fp"] == handle_a.local_fingerprint
 
 
+# --------------------------------------------------------------------- #
+# E1 — frame traversal
+# --------------------------------------------------------------------- #
+
+_MIB = 1024 * 1024
+
+
+def test_e1_8mib_roundtrip_frames_and_tags() -> None:
+    """8 MiB roundtrip (correctness first): 64-KiB frames with the exact
+    frame count, the tag contract (truncation raises), and a SOFT time
+    ceiling — never a hard machine-speed assert."""
+    from nacl.public import PrivateKey
+
+    from federation.crypto import (
+        V2_ABYTES,
+        V2_CHUNK_BYTES,
+        V2_HEADER_BYTES,
+        DecryptError,
+        v2_open_bytes,
+        v2_seal_bytes,
+    )
+
+    rec = PrivateKey.generate()
+    pk, sk = bytes(rec.public_key), bytes(rec)
+    ad = b"meta"
+    plain = bytes(range(256)) * (8 * _MIB // 256)
+    blob = v2_seal_bytes(plain, recipient_static_pk=pk, ad=ad)
+    # exact frame structure: 128 full message frames + the empty FINAL one
+    # (a final frame with no payload is the tag-only 17-byte frame).
+    wire = len(blob) - 32 - V2_HEADER_BYTES
+    assert wire == (
+        (8 * _MIB // V2_CHUNK_BYTES) * (V2_CHUNK_BYTES + V2_ABYTES) + V2_ABYTES
+    )
+    t0 = time.perf_counter()
+    out = v2_open_bytes(blob, static_sk=sk, ad=ad)
+    elapsed = time.perf_counter() - t0
+    assert out == plain
+    assert elapsed < 5.0  # soft ceiling (flake-avoidance, not a repro)
+    # truncation (the final tag-only frame removed) must raise — the TAG
+    # contract.
+    truncated = blob[: len(blob) - V2_ABYTES]
+    with pytest.raises(DecryptError):
+        v2_open_bytes(truncated, static_sk=sk, ad=ad)
+    # tampering with the first frame raises (AEAD).
+    tampered = bytearray(blob)
+    tampered[64] = tampered[64] ^ 1
+    with pytest.raises(DecryptError):
+        v2_open_bytes(bytes(tampered), static_sk=sk, ad=ad)
+
+
+def test_e1_open_scales_quadratic_free() -> None:
+    """The frame traversal must keep O(n) copy cost: doubling the payload
+    (4× the frames) must not quadruple the copy work. The scaling check
+    (min-of-2) de-flakes the soft comparison; the absolute ceiling stays a
+    generous soft bound."""
+    from nacl.public import PrivateKey
+
+    from federation.crypto import v2_open_bytes, v2_seal_bytes
+
+    rec = PrivateKey.generate()
+    pk, sk = bytes(rec.public_key), bytes(rec)
+    ad = b"meta"
+    warm = v2_seal_bytes(b"x" * _MIB, recipient_static_pk=pk, ad=ad)
+    v2_open_bytes(warm, static_sk=sk, ad=ad)  # warm-up (imports, allocator)
+
+    blobs: dict[int, bytes] = {}
+    for mib in (16, 64):
+        blobs[mib] = v2_seal_bytes(
+            b"P" * (mib * _MIB), recipient_static_pk=pk, ad=ad
+        )
+
+    def open_best(mib: int) -> float:
+        best = float("inf")
+        for _ in (0, 1):
+            t0 = time.perf_counter()
+            out = v2_open_bytes(blobs[mib], static_sk=sk, ad=ad)
+            elapsed = time.perf_counter() - t0
+            assert len(out) == mib * _MIB
+            best = min(best, elapsed)
+        return best
+
+    small, big = open_best(16), open_best(64)
+    # an O(n²) traversal would land at ~16×+ (33× measured pre-fix); the
+    # linear bound is ~4×. The band sits well between the two regimes and
+    # leaves headroom for scheduler noise (never a 10^-3-s assertion).
+    assert big < small * 6.0, f"quadratic frame traversal: {small:.3f}s → {big:.3f}s"
+    assert big < 5.0  # soft absolute ceiling
+
+
