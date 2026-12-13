@@ -198,6 +198,17 @@ CREATE TABLE IF NOT EXISTS fairuse_counters (
 );
 CREATE INDEX IF NOT EXISTS idx_fairuse_counters_key
     ON fairuse_counters(cluster, capability);
+-- R3-4 (Copilot-Runde 3): the mirror's in-flight reservations are DURABLE
+-- — a daemon restart loads the persisted stand instead of the reset one
+-- (the tasks it reserved keep running). The grant key is
+-- (cluster, capability) — the same budget key the windows use.
+CREATE TABLE IF NOT EXISTS fairuse_inflight (
+    cluster     TEXT NOT NULL,
+    capability  TEXT NOT NULL,
+    n           INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (cluster, capability)
+);
 -- T-249: the async return leg — a result arriving with no open stage is
 -- PERSISTED (never silently dropped) and becomes pollable via
 -- GET /fed/v1/results/{id}. Keyed by the result message's own
@@ -982,6 +993,41 @@ class MetadataIndex:
                     (cluster, capability, f"{kind}:%", window_key),
                 )
             return count
+
+    def fairuse_inflight_count(self, cluster: str, capability: str) -> int:
+        """Read one grant key's persisted in-flight stand (R3-4, no mutation)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT n FROM fairuse_inflight "
+                "WHERE cluster = ? AND capability = ?",
+                (cluster, capability),
+            ).fetchone()
+            return int(row["n"]) if row else 0
+
+    def bump_fairuse_inflight(
+        self, cluster: str, capability: str, *, delta: int = 0
+    ) -> int:
+        """Persist the in-flight counter's delta for one grant key (R3-4).
+
+        Atomic upsert; the counter clamps at 0 (a release never drives the
+        durable stand negative). Returns the new persisted stand.
+        """
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO fairuse_inflight "
+                "(cluster, capability, n, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(cluster, capability) "
+                "DO UPDATE SET n = MAX(0, n + excluded.n), "
+                "updated_at = excluded.updated_at",
+                (cluster, capability, int(delta), _utcnow_iso()),
+            )
+            row = self._conn.execute(
+                "SELECT n FROM fairuse_inflight "
+                "WHERE cluster = ? AND capability = ?",
+                (cluster, capability),
+            ).fetchone()
+            return int(row["n"]) if row else 0
 
     def fairuse_rows(self, cluster: str, capability: str) -> list[dict[str, Any]]:
         """Introspection: every window row of one budget key.

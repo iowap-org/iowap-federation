@@ -745,7 +745,8 @@ class FederationDaemon:
         node-level results store (``RESULT_PERSISTED``) and ships it back
         to the origin over the same sealed channel the forward used
         (:meth:`_write_result_file`). The shipped correlation is consumed;
-        a not-yet-completed or unroutable one stays open.
+        a not-yet-completed or unroutable one stays open; a FAILED/removed
+        task ends the stage scope (R3-4: release + consume + audit).
 
         Returns the number of results shipped.
         """
@@ -770,8 +771,13 @@ class FederationDaemon:
         Completion predicate: the correlated local task's correlated stage
         (``stage_id`` from the submit response) reads ``completed`` at the
         relay; the ship payload is that stage's result. A relay that does
-        not know the task (cleaned up before completion) stays open — the
-        information what happened is lost to us, not silently discarded.
+        not know the task (cleaned up before completion) or a task whose
+        status is a terminal failure (``failed``/``error``) ends the stage
+        scope: the mirror's in-flight slot is released, the correlation is
+        consumed and the outcome is audited (R3-4) — a poll that stays open
+        forever would leak the slot it reserved. A transport-LEVEL failure
+        (the relay down — an exception) is NOT terminal: it stays open and
+        retries next cycle.
         """
         row_remote = str(row.get("remote") or "")
         row_remote_task_id = str(row.get("remote_task_id") or "")
@@ -787,6 +793,15 @@ class FederationDaemon:
             )
             return False
         if not isinstance(view, dict) or view.get("error"):
+            # R3-4 (Copilot-Runde 3): the relay ANSWERING for the task it no
+            # longer knows (404/removed — the error view) is terminal: the
+            # stage scope is over. Release the mirror's in-flight slot the
+            # admission reserved (B2), consume the correlation (it can never
+            # ship) and audit. An exception above (the relay DOWN) stays a
+            # retry — it is a transport failure, not a task verdict.
+            self._abandon_result_return(
+                row, reason="task missing at the relay (error view)"
+            )
             return False
         stages = view.get("stages") or [] if isinstance(view.get("stages"), list) else []
         target = next(
@@ -798,6 +813,14 @@ class FederationDaemon:
             or str((view.get("task") or {}).get("status") or "")
         )
         if status != "completed":
+            if status in ("failed", "error"):
+                # R3-4: the poll's terminal statuses — the task will never
+                # complete, the stage scope ends NOW: release the mirror's
+                # in-flight slot (the failed submission would hold it
+                # forever) + consume the correlation + the audit line.
+                self._abandon_result_return(
+                    row, reason=f"task status={status!r}"
+                )
             return False
         result_payload = (target or {}).get("result") if target is not None else None
         if not isinstance(result_payload, dict):
@@ -894,6 +917,52 @@ class FederationDaemon:
             stage=row_remote_task_id,
         )
         return True
+
+    def _abandon_result_return(
+        self, row: dict[str, Any], *, reason: str
+    ) -> None:
+        """Terminal bookkeeping for a result return that can never ship.
+
+        R3-4 (Copilot-Runde 3): the correlated local relay task FAILED (the
+        poll's ``failed``/``error`` status) or the relay no longer knows it
+        (the error view — 404/removed). The stage scope is over, so:
+
+        * the mirror's in-flight slot the ADMISSION reserved for this stage
+          (B2, ``_inbound_policy_by_stage``) is released — the submission
+          that failed must not hold the parallel cap open forever;
+        * the result-return correlation is consumed — a row for a task that
+          will never complete would be polled (and logged) forever;
+        * one audit line names the reason and whether a slot was actually
+          held (pre-restart stages ride the persisted stand without a live
+          binding — see :class:`FairUse`'s R3-4 — those release nothing).
+
+        Best-effort: a bookkeeping failure never crashes the poll loop.
+        """
+        row_remote = str(row.get("remote") or "")
+        row_remote_task_id = str(row.get("remote_task_id") or "")
+        stage_key = row_remote_task_id or str(row.get("message_id") or "")
+        released = self._release_inbound_slot(stage_key)
+        if self.index is not None and row_remote_task_id:
+            try:
+                self.index.delete_correlation(
+                    row_remote_task_id,
+                    remote=row_remote or None,
+                )
+            except Exception as exc:  # noqa: BLE001 — bookkeeping stays best-effort
+                log.debug(
+                    "result return abandon consume %s: %s",
+                    row_remote_task_id, exc,
+                )
+        log.warning(
+            "RESULT_RETURN_ABANDONED message_id=%s remote_task_id=%s "
+            "task=%s reason=%s slot_released=%s — the task will never "
+            "complete; the stage scope ended",
+            row.get("message_id") or "-",
+            row_remote_task_id or "-",
+            str(row.get("task_id") or "") or "-",
+            reason,
+            "yes" if released else "no live binding",
+        )
 
     def _persist_shipped_result(
         self, envelope: dict[str, Any], origin: str

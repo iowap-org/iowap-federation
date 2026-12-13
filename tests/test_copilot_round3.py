@@ -19,6 +19,16 @@ Every test name carries its finding id. Findings triaged 2026-12-14:
   or its outbox is missing — the caller consumed the correlation anyway
   and the delivery was lost. ``None`` now defers the ship: the
   correlation stays open and the next cycle retries.
+* R3-4 — the mirror's in-flight reservations are PERSISTENT and the
+  result-return's terminal states release. The parallel-slot counter
+  was memory-only (a daemon restart reset it while the tasks it
+  reserved still ran → over-admission), and a relay task that FAILED
+  (or vanished) never completed its stage: the slot leaked forever.
+  The counter now rides the node_level ``state.db``
+  (``fairuse_inflight``, loaded on construction, written through on
+  claim/release), and the completion poll releases + consumes on the
+  terminal statuses (``failed``/``error``) and on a missing task, with
+  an audit line.
 """
 
 from __future__ import annotations
@@ -384,3 +394,157 @@ def test_r3_3_result_return_without_a_write_keeps_the_correlation_open(
     assert json.loads(result_file.read_text())["remote_task_id"] == "st-10"
     assert idx.list_open_result_returns() == []
     assert d.results_sent == 1
+
+
+# --------------------------------------------------------------------- #
+# R3-4 — persistent in-flight reservations + terminal-state release
+# --------------------------------------------------------------------- #
+
+
+class FailingPollClient(PollClient):
+    """PollClient whose correlated relay task can TERMINATE in place."""
+
+    def fail_local(self, task_id: str, stage_id: str) -> None:
+        """Flip the task view to failed (the mirror task died)."""
+        self.task_views[task_id] = {
+            "task": {"task_id": task_id, "status": "failed"},
+            "stages": [
+                {"stage_id": stage_id, "status": "failed", "result": None}
+            ],
+        }
+
+    def drop_local(self, task_id: str) -> None:
+        """Make the relay forget the task (cleaned up before completion)."""
+        self.task_views.pop(task_id, None)
+
+
+def _daemon_with_poll_client(
+    isolated_fs: Path, tmp_path: Path, client: PollClient
+):
+    """The round-3 executor harness: a routed daemon with an index."""
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    register(isolated_fs, "http")
+    d = make_routed_daemon(
+        client, _b_config(isolated_fs), isolated_fs, FakeTransport(), index=idx
+    )
+    return d, idx
+
+
+def test_r3_4_fairuse_inflight_persists_across_a_restart(tmp_path: Path) -> None:
+    """R3-4 (1): the mirror's in-flight reservations live in the node_level
+    state.db — a daemon restart loads the persisted stand instead of the
+    reset (memory-only) one, so the restart cannot over-admit past the
+    parallel cap while the tasks it reserved still run."""
+    from federation.fairuse import FairUseRegistry, REASON_PARALLEL
+
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    registry = FairUseRegistry(counters=idx)
+    policy = registry.for_cap("fed-a", "image.gen")
+    assert policy is not None
+    assert policy.claim_reasoned()[0]
+    assert policy.claim_reasoned()[0]
+    assert policy.in_flight == 2
+
+    # the restart: a fresh registry over the same store loads the stand
+    reborn_idx = MetadataIndex(tmp_path / "state" / "state.db")
+    reborn = FairUseRegistry(counters=reborn_idx)
+    reborn_policy = reborn.for_cap("fed-a", "image.gen")
+    assert reborn_policy is not None
+    assert reborn_policy.in_flight == 2
+    assert reborn_policy.block_reason() == REASON_PARALLEL
+
+    # a release persists its_delta the same way
+    reborn_policy.release()
+    assert reborn_policy.in_flight == 1
+    assert idx.fairuse_inflight_count("fed-a", "image.gen") == 1
+
+
+def test_r3_4_failed_task_releases_the_mirror_slot_and_frees_the_next_submit(
+    isolated_fs, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R3-4 (2): a relay task that FAILED terminates the stage scope — the
+    mirror's in-flight slot is released (the persisted stand follows), the
+    correlation is consumed, and the next submit from the same sender
+    ADMITS again instead of queueing behind a dead slot forever."""
+    client = FailingPollClient()
+    d, idx = _daemon_with_poll_client(isolated_fs, tmp_path, client)
+    fwd = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-r4-1", "st-r4-1")
+    )
+    assert d._process_inbox_file(None, fwd) == "submitted"
+    policy = d.fairuse.for_cap("fed-a", "image.gen")
+    assert policy is not None
+    assert policy.in_flight == 1  # the admission reserved the slot
+    assert len(idx.list_open_result_returns()) == 1
+
+    client.fail_local("local-1", "local-s1")
+    with caplog.at_level(logging.WARNING):
+        assert d._result_return_cycle() == 0
+    assert idx.list_open_result_returns() == []  # the stage scope ended
+    assert policy.in_flight == 0  # the slot is free (in memory AND on disk)
+    assert idx.fairuse_inflight_count("fed-a", "image.gen") == 0
+    assert any(
+        "RESULT_RETURN_ABANDONED" in r.message for r in caplog.records
+    )
+
+    # the next submit from the same sender ADMITS (not held by the cap)
+    fwd2 = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-r4-2", "st-r4-2")
+    )
+    assert d._process_inbox_file(None, fwd2) == "submitted"
+
+
+def test_r3_4_missing_task_releases_and_audits(
+    isolated_fs, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R3-4 (2, coverage): a task the RELAY no longer knows (404/removed —
+    the error view) is terminal too: the slot releases (with an audit log)
+    and the correlation is consumed instead of polling a ghost forever."""
+
+    class GhostPollClient(PollClient):
+        def get_task(self, task_id: str) -> dict[str, Any]:
+            # the missing-task shape the relay answers for unknown ids
+            self.get_task_calls.append(task_id)
+            return {"error": "not found", "task_id": task_id}
+
+    client = GhostPollClient()
+    d, idx = _daemon_with_poll_client(isolated_fs, tmp_path, client)
+    fwd = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-r4-3", "st-r4-3")
+    )
+    assert d._process_inbox_file(None, fwd) == "submitted"
+    policy = d.fairuse.for_cap("fed-a", "image.gen")
+    assert policy is not None
+    assert policy.in_flight == 1
+    assert len(idx.list_open_result_returns()) == 1
+
+    with caplog.at_level(logging.WARNING):
+        assert d._result_return_cycle() == 0
+    assert idx.list_open_result_returns() == []
+    assert policy.in_flight == 0
+    assert "RESULT_RETURN_ABANDONED" in caplog.text
+
+
+def test_r3_4_relay_down_still_stays_open(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """The CONTROL: a transport-LEVEL failure (the relay unreachable — an
+    exception, no error view) is NOT terminal: the correlation stays open
+    for the next cycle and the slot stays reserved."""
+
+    class DownClient(PollClient):
+        def get_task(self, task_id: str) -> dict[str, Any]:
+            self.get_task_calls.append(task_id)
+            raise RuntimeError("relay down")
+
+    client = DownClient()
+    d, idx = _daemon_with_poll_client(isolated_fs, tmp_path, client)
+    fwd = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-r4-4", "st-r4-4")
+    )
+    assert d._process_inbox_file(None, fwd) == "submitted"
+    policy = d.fairuse.for_cap("fed-a", "image.gen")
+    assert policy is not None
+    assert d._result_return_cycle() == 0
+    assert len(idx.list_open_result_returns()) == 1
+    assert policy.in_flight == 1

@@ -191,6 +191,8 @@ class MemoryFairUseCounters:
 
     def __init__(self) -> None:
         self._counts: dict[tuple[str, str, str], int] = {}
+        # R3-4: the in-flight counter's persistent stand, mirrored in-process
+        self._inflight: dict[tuple[str, str], int] = {}
         self._lock = threading.Lock()
 
     def bump_fairuse_window(
@@ -211,6 +213,22 @@ class MemoryFairUseCounters:
     ) -> int:
         with self._lock:
             return self._counts.get((cluster, capability, window_key), 0)
+
+    def fairuse_inflight_count(self, cluster: str, capability: str) -> int:
+        """Read one grant key's in-flight stand (R3-4 surface, in-process)."""
+        with self._lock:
+            return self._inflight.get((cluster, capability), 0)
+
+    def bump_fairuse_inflight(
+        self, cluster: str, capability: str, *, delta: int = 0
+    ) -> int:
+        """Apply the in-flight counter's delta (R3-4 surface, clamped at 0)."""
+        with self._lock:
+            value = self._inflight.get((cluster, capability), 0) + int(delta)
+            if value < 0:
+                value = 0
+            self._inflight[(cluster, capability)] = value
+            return value
 
 
 # --------------------------------------------------------------------------- #
@@ -270,6 +288,13 @@ class FairUse:
         # T-121: one budget store — state.db when wired, in-process
         # counters otherwise (never a JSON file).
         self._counters = counters if counters is not None else MemoryFairUseCounters()
+        # R3-4 (Copilot-Runde 3): the in-flight counter is PERSISTED with the
+        # budget (the same T-121 store). A fresh construction loads the
+        # persisted stand — a daemon restart must not reset the parallel cap
+        # while the mirror tasks it reserved still run. ``_rebuild`` follows
+        # below with the live carried value (the successor's truth), so the
+        # load only matters when no previous object exists (a process start).
+        self._in_flight = self._load_persisted_inflight()
 
     # ------------------------------------------------------------------ #
     # window reads
@@ -301,6 +326,38 @@ class FairUse:
                 self.cluster, self.capability, window_key, exc,
             )
             return 0
+
+    def _load_persisted_inflight(self) -> int:
+        """R3-4: the persisted in-flight stand for this grant key (a restart's
+        load). A store without the in-flight surface (an older counters
+        duck-type) and a failing store both read as 0."""
+        load = getattr(self._counters, "fairuse_inflight_count", None)
+        if load is None:
+            return 0
+        try:
+            return max(int(load(self.cluster, self.capability)), 0)
+        except Exception as exc:  # noqa: BLE001 — the store must not break the gate
+            log.debug(
+                "in-flight load failed for %s: %s", self.grant_key, exc
+            )
+            return 0
+
+    def _persist_inflight_delta(self, delta: int) -> None:
+        """R3-4: write the in-flight counter's delta through to the store.
+
+        Best-effort (never breaks the gate — only the durable stand lags
+        until the next claim/release). A counters object without the
+        in-flight surface skips silently (the pre-R3-4 surfaces)."""
+        bump = getattr(self._counters, "bump_fairuse_inflight", None)
+        if bump is None:
+            return
+        try:
+            bump(self.cluster, self.capability, delta=delta)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "in-flight persistence failed for %s (%+d): %s",
+                self.grant_key, delta, exc,
+            )
 
     @property
     def daily_count(self) -> int:
@@ -372,6 +429,9 @@ class FairUse:
                 )
                 return (False, reason)
             self._in_flight += 1
+            # R3-4: the reservation is durable — the persisted stand follows
+            # every claim (a restart loads it instead of the reset one).
+            self._persist_inflight_delta(1)
             self._bump_budget_locked()
             log.debug(
                 "FAIRUSE_CLAIM capability=%s cluster=%s in_flight=%d "
@@ -419,6 +479,9 @@ class FairUse:
         with self._lock:
             if self._in_flight > 0:
                 self._in_flight -= 1
+                # R3-4: the release is durable — the persisted stand follows
+                # every release (clamped at 0 inside the store's upsert).
+                self._persist_inflight_delta(-1)
             log.debug(
                 "FAIRUSE_RELEASE capability=%s cluster=%s in_flight=%d",
                 self.capability, self.cluster, self._in_flight,
