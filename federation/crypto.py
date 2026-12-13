@@ -286,12 +286,18 @@ def v2_open_bytes(blob: bytes, *, static_sk: bytes, ad: bytes) -> bytes:
     crypto_secretstream_xchacha20poly1305_init_pull(state, header, key)
     out = bytearray()
     last_tag: int | None = None
-    data = frames
-    while data:
-        if len(data) >= V2_CHUNK_BYTES + V2_ABYTES:
-            frame, data = data[:V2_CHUNK_BYTES + V2_ABYTES], data[V2_CHUNK_BYTES + V2_ABYTES:]
-        else:
-            frame, data = data, b""
+    # E1 (Copilot-Runde 2): frame traversal BY OFFSET — the old loop sliced
+    # the remaining ciphertext per frame (a rest-copy every frame, quadratic
+    # in the frame count). A memoryview over the frames + one offset walks
+    # the stream with a single per-frame materialisation (the 64-KiB frame
+    # bytes the primitive requires), O(n) total.
+    mv = memoryview(frames)
+    total = len(mv)
+    offset = 0
+    while offset < total:
+        take = min(V2_CHUNK_BYTES + V2_ABYTES, total - offset)
+        frame = bytes(mv[offset:offset + take])
+        offset += take
         try:
             chunk, tag = crypto_secretstream_xchacha20poly1305_pull(state, frame, ad)
         except (nacl.exceptions.CryptoError, Exception) as e:
