@@ -50,6 +50,7 @@ from tests.test_federation_node import (
     FakeRelayClient,
     FakeTransport,
     _write_transport_inbox,
+    make_daemon,
     make_routed_daemon,
     register,
 )
@@ -548,3 +549,256 @@ def test_r3_4_relay_down_still_stays_open(
     assert d._result_return_cycle() == 0
     assert len(idx.list_open_result_returns()) == 1
     assert policy.in_flight == 1
+
+
+# --------------------------------------------------------------------- #
+# R3-5 — routed polling: sanitize + route-scope + populate + tokenless
+# --------------------------------------------------------------------- #
+
+
+class _RegTransport(FakeTransport):
+    """A FakeTransport with the R3-5 poll-registration surface."""
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        # id → the bound route (None = the legacy flat form)
+        self.pending_ids: dict[str, str | None] = {}
+
+    def register_pending_ids(self, mapping: dict[str, str | None]) -> None:
+        self.pending_ids = {**self.pending_ids, **mapping}
+
+
+def test_r3_5_poll_rejects_remote_controlled_message_ids(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R3-5 (a): the body's ``message_id`` is REMOTE-controlled — an id
+    outside the admitted message-id class (no leading dot, no separator, no
+    traversal, ≤128 chars) is rejected BEFORE any write: no file, a warning,
+    ``[]`` from the sync cycle, never a crash."""
+    import httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    served: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        mid = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(
+            200, json={"message_id": served.get("id", mid), "payload": {}}
+        )
+
+    t._mock_transport = httpx.MockTransport(handler)
+    t.connect("https://peer.example", "tok")
+    for evil in ("../../etc/evil", "/abs", "a/b", ".leading", "sp ace", "x/y/../z"):
+        served["id"] = evil
+        t.pending_ids = {"probe"}
+        inbox2 = tmp_path / f"inbox-{abs(hash(evil))}"
+        with caplog.at_level(logging.WARNING):
+            assert t.sync_inbox(inbox2) == []
+        assert inbox2.is_dir() and list(inbox2.rglob("*")) == []
+        assert not (tmp_path / "etc" / "evil.json").exists()
+        assert not (tmp_path / "abs.json").exists()
+        assert "RESULT_POLL" in caplog.text
+    t.close()
+
+
+def test_r3_5_poll_writes_the_fallback_mid_only_when_safe(tmp_path: Path) -> None:
+    """R3-5 (a): the fallback (no ``message_id`` in the body) writes OUR
+    own sanitized polled id — the contract T-095 had (unchanged behavior)."""
+    import httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"payload": {"r": 1}})
+
+    t._mock_transport = httpx.MockTransport(handler)
+    t.connect("https://peer.example", "tok")
+    t.pending_ids = {"probe"}
+    inbox = tmp_path / "inbox"
+    assert t.sync_inbox(inbox) == ["probe"]
+    assert (inbox / "probe.json").exists()
+    t.close()
+
+
+def test_r3_5_poll_never_requests_an_unsafe_pending_id(tmp_path: Path) -> None:
+    """R3-5 (a): a pending id outside the admitted class never reaches the
+    wire (our ids are self-generated — the sanitize asserts it anyway)."""
+    import httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fed/v1/discover":
+            return httpx.Response(200, json=[])  # connect()'s own probe
+        raise AssertionError(f"a poll went out with the unsafe id: {request.url}")
+
+    t = HttpTransport({})
+    t._mock_transport = httpx.MockTransport(handler)
+    t.connect("https://peer.example", "tok")
+    t.pending_ids = {"../weird"}
+    inbox = tmp_path / "inbox"
+    assert t.sync_inbox(inbox) == []
+    assert list(inbox.rglob("*")) == []
+    t.close()
+
+
+def test_r3_5_route_bound_pending_ids_poll_only_their_route(tmp_path: Path) -> None:
+    """R3-5 (b): a route-bound poll id is pulled through EXACTLY its own
+    route's client — a second configured route never polls foreign ids."""
+    import httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    t.route_config = {
+        "http~https://ra": ("https://ra:8791", "ta"),
+        "http~https://rb": ("https://rb:8791", "tb"),
+    }
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url.host))
+        return httpx.Response(404)
+
+    t._mock_transport = httpx.MockTransport(handler)
+    t.pending_ids = {"mine-a": "http~https://ra", "mine-b": "http~https://rb"}
+    assert t.sync_inbox(tmp_path / "inbox") == []
+    assert sorted(calls) == ["ra", "rb"]  # both pulled, never crossed
+
+
+def test_r3_5_flat_pending_ids_keep_polling_every_route(tmp_path: Path) -> None:
+    """R3-5 (b) compat: the legacy flat form (a set) keeps the pre-R3-5
+    every-configured-route pull (the round-2 A3 contract stays green)."""
+    import httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    t.route_config = {
+        "http~https://ra": ("https://ra:8791", "ta"),
+        "http~https://rb": ("https://rb:8791", "tb"),
+    }
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url.host))
+        return httpx.Response(404)
+
+    t._mock_transport = httpx.MockTransport(handler)
+    t.pending_ids = {"res-flat"}
+    t.sync_inbox(tmp_path / "inbox")
+    assert sorted(calls) == ["ra", "rb"]
+
+
+def test_r3_5_submit_registers_the_result_poll_on_the_origins_transport(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """R3-5 (c): the submit's poll registration — after the C1 correlation
+    the daemon has registered the origin's stage id on ITS channel's
+    transport (no manual ``pending_ids`` setup anywhere)."""
+    client = PollClient()
+    transport = _RegTransport()
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    register(isolated_fs, "http")
+    d = make_routed_daemon(
+        client, _b_config(isolated_fs), isolated_fs, transport, index=idx
+    )
+    fwd = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-r5c-1", "st-r5c-1")
+    )
+    assert d._process_inbox_file(None, fwd) == "submitted"
+    assert transport.pending_ids.get("st-r5c-1") == "http~https://fed-a:8790"
+
+
+def test_r3_5_refresh_result_polls_follows_the_open_correlations(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """R3-5 (c): the per-cycle poll list IS the index's open result-return
+    rows — consumed rows drop out, open ones stay, every cycle."""
+    client = PollClient()
+    transport = _RegTransport()
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    register(isolated_fs, "http")
+    d = make_routed_daemon(
+        client, _b_config(isolated_fs), isolated_fs, transport, index=idx
+    )
+    f1 = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-r5c-2", "st-r5c-2")
+    )
+    f2 = _write_transport_inbox(
+        "http", isolated_fs, _forward_env("fwd-r5c-3", "st-r5c-3")
+    )
+    assert d._process_inbox_file(None, f1) == "submitted"
+    assert d._process_inbox_file(None, f2) == "submitted"
+    d._refresh_result_polls()
+    assert transport.pending_ids == {
+        "st-r5c-2": "http~https://fed-a:8790",
+        "st-r5c-3": "http~https://fed-a:8790",
+    }
+
+    # one task completes + ships → its correlation is consumed → the
+    # NEXT refresh drops its poll id; the still-open one stays
+    client.complete_local("local-1", "local-s1", {"answer": "ok"})
+    assert d._result_return_cycle() == 1
+    d._refresh_result_polls()
+    assert transport.pending_ids == {"st-r5c-3": "http~https://fed-a:8790"}
+
+
+def test_r3_5_sync_inbox_tokenless_is_quiet(tmp_path: Path) -> None:
+    """R3-5 (d): the EMPTY route map (every route tokenless) never builds a
+    client and answers ``[]``; an empty poll list answers ``[]`` in BOTH
+    modes — the unconnected legacy transport is never touched for nothing."""
+    from federation.transports.http_transport import HttpTransport
+
+    # the empty route map with a bound id: no client build, no raise
+    t = HttpTransport({})
+    t.route_config = {}
+    t.pending_ids = {"s": "http~https://x"}
+    assert t.sync_inbox(tmp_path / "inbox") == []
+    assert t._routed_clients == {}
+    # empty poll list, routed mode: quiet []
+    t2 = HttpTransport({})
+    t2.route_config = {"http~https://ra": ("https://ra:8791", "ta")}
+    t2.pending_ids = set()
+    assert t2.sync_inbox(tmp_path / "inbox") == []
+    # empty poll list, LEGACY unconnected: quiet [] (no RuntimeError)
+    t3 = HttpTransport({})
+    t3.pending_ids = set()
+    assert t3.sync_inbox(tmp_path / "inbox") == []
+
+
+def test_r3_5_tokenless_daemon_keeps_an_empty_route_map(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """R3-5 (d): a recipient without a token leaves the transport with an
+    EMPTY route map — which stays ROUTED (not collapsed to a legacy None):
+    the sync cycle answers quietly instead of crashing the cycle."""
+    from federation.transports.http_transport import HttpTransport
+
+    cfg = NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(id="fed-b", age_recipient="", routes=("http~https://fed-b:8791",))
+        ],
+        offer=[{"capability": "image.gen", "name": "image.gen", "fed": True}],
+    )
+
+    def factory(manifest: Any) -> HttpTransport:
+        return HttpTransport({})
+
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    register(isolated_fs, "http")
+    d = make_daemon(
+        FakeRelayClient(), cfg, isolated_fs, transport_factory=factory, index=idx
+    )
+    d.registry.reconcile()
+    assert d._sync_one_transport(d.registry.transports["http"]) == {
+        "sent": [],
+        "received": [],
+    }
+    t = d._transports["http"]
+    assert getattr(t, "route_config") == {}  # the None-gate: { } stays routed

@@ -719,7 +719,7 @@ class FederationDaemon:
             )
             return False
         try:
-            return bool(
+            recorded = bool(
                 self.index.set_correlation(
                     message_id,
                     task_id=local_task_id,
@@ -734,6 +734,51 @@ class FederationDaemon:
                 "RESULT_RETURN_RECORD_FAILED message_id=%s: %s", message_id, exc
             )
             return False
+        if recorded:
+            # R3-5 (c): the poll registration rides the submit — the
+            # origin's stage id becomes a routable poll id NOW (no manual
+            # pending_ids setup anywhere). Best-effort: a registration
+            # failure never breaks the submit.
+            try:
+                self._register_result_poll(origin, remote_task_id)
+            except Exception as exc:  # noqa: BLE001 — the registration must not break the submit
+                log.debug(
+                    "result poll registration failed for stage %s: %s",
+                    remote_task_id, exc,
+                )
+        return recorded
+
+    def _register_result_poll(self, origin: str, stage: str) -> bool:
+        """Register ONE result poll id at submit time (R3-5 (c)).
+
+        The id (the origin's stage id — the ``remote_task_id`` this node
+        correlates on) is bound to the route the RESULT will travel (the
+        same resolution :meth:`_ship_result_return` uses), on the transport
+        of that route. A transport without the poll surface (a fake/legacy
+        one) is skipped. Returns ``True`` when registered.
+        """
+        if not origin or not stage:
+            return False
+        try:
+            resolved = self._route_for_stage({"payload": {"remote": origin}})
+        except Exception:  # noqa: BLE001 — config errors must not break the submit
+            resolved = None
+        if resolved is None:
+            return False
+        _recipient, route = resolved
+        manifest = self.registry.route_for(route)
+        if manifest is None:
+            return False
+        transport = self._get_transport(manifest)
+        if transport is None or not hasattr(transport, "register_pending_ids"):
+            return False
+        transport.register_pending_ids({stage: route})
+        log.info(
+            "RESULT_POLL_REGISTERED stage=%s route=%s — the origin's result "
+            "poll is bound to its own channel",
+            stage, route,
+        )
+        return True
 
     def _result_return_cycle(self) -> int:
         """The executor's completion poll (C1, Copilot-Runde 2).
@@ -963,6 +1008,62 @@ class FederationDaemon:
             reason,
             "yes" if released else "no live binding",
         )
+
+    def _refresh_result_polls(self) -> int:
+        """The per-cycle poll list (R3-5 (c)): the index's OPEN result-return
+        correlations.
+
+        The poll list is rebuilt from the durable correlation table every
+        inbox cycle: each open row's ``remote_task_id`` (the id this executor
+        correlates on) is bound to the route the ship rides, on that route's
+        transport. Consumed rows (shipped/abandoned) drop their poll id at
+        the next cycle; the transports' legacy flat entries (route ``None``)
+        survive untouched.
+
+        Returns the number of transports refreshed.
+        """
+        if self.index is None:
+            return 0
+        try:
+            rows = self.index.list_open_result_returns()
+        except Exception as exc:  # noqa: BLE001 — a store failure must not kill the drain
+            log.error("result poll refresh failed: %s", exc)
+            return 0
+        per_transport: dict[str, dict[str, str]] = {}
+        for row in rows:
+            remote = str(row.get("remote") or "")
+            stage = str(row.get("remote_task_id") or "")
+            if not remote or not stage:
+                continue
+            try:
+                resolved = self._route_for_stage({"payload": {"remote": remote}})
+            except Exception:  # noqa: BLE001 — config errors must not kill the cycle
+                resolved = None
+            if resolved is None:
+                continue
+            _recipient, route = resolved
+            manifest = self.registry.route_for(route)
+            if manifest is None:
+                continue
+            per_transport.setdefault(manifest.name, {})[stage] = route
+        refreshed = 0
+        for name, routed in per_transport.items():
+            manifest = self.registry.transports.get(name)
+            if manifest is None:
+                continue
+            transport = self._get_transport(manifest)
+            if transport is None or not hasattr(transport, "pending_ids"):
+                continue
+            merged = {
+                mid: bound
+                for mid, bound in dict(transport.pending_ids).items()
+                # the legacy flat form survives the index-driven rebuild
+                if bound is None
+            }
+            merged.update(routed)
+            transport.pending_ids = merged
+            refreshed += 1
+        return refreshed
 
     def _persist_shipped_result(
         self, envelope: dict[str, Any], origin: str
@@ -2426,7 +2527,11 @@ class FederationDaemon:
                 if recipient.http_token:
                     route_config[route] = (parsed.recipient, recipient.http_token)
         for attr, value in (
-            ("route_config", route_config or None),
+            ("route_config", route_config),
+            # R3-5 (d): an EMPTY route map (no token-bearing route) stays
+            # ROUTED — collapsing it to None would make the transport look
+            # legacy-unconnected and crash every sync cycle on the legacy
+            # ``_require_client()`` (the tokenless node must sync quietly).
             ("archive_dir", federation_root() / "archive" / name),
             ("registry", self.lifecycle),
             ("retry_policy", self.retry_policy),
@@ -3485,6 +3590,13 @@ class FederationDaemon:
                 self._result_return_cycle()
             except Exception as exc:  # noqa: BLE001 — the poll must not kill the drain
                 log.error("result return cycle failed: %s", exc)
+            # R3-5 (c): the poll list follows the open result-return
+            # correlations each cycle (routes ride with them; consumed rows
+            # drop their poll id).
+            try:
+                self._refresh_result_polls()
+            except Exception as exc:  # noqa: BLE001 — the refresh must not kill the drain
+                log.error("result poll refresh failed: %s", exc)
             self._sleep(self.inbox_interval)
 
     def _inbox_cycle(self) -> int:
