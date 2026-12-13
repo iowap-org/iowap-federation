@@ -65,6 +65,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from federation.ack import (
+    clear_inbox_file_processed,
+    mark_inbox_file_processed,
+)
 from federation.config import NodeConfig, Recipient, load_node_config
 from federation.crypto import Crypto, CryptoError, V2Crypto
 from federation.envelope import (
@@ -1602,11 +1606,18 @@ class FederationDaemon:
         return "held"
 
     def _discard_inbox_file(self, path: Path) -> None:
-        """Remove a rejected inbound task file (best effort)."""
+        """Remove a rejected inbound task file (best effort).
+
+        R3-2: the removal follows a CONSUMED decision — the processed
+        marker precedes the unlink and is cleared only on success.
+        """
+        mark_inbox_file_processed(path)
         try:
             path.unlink()
         except OSError as exc:
             log.warning("could not remove inbox file %s: %s", path, exc)
+        else:
+            clear_inbox_file_processed(path)
 
     def _release_inbound_slot(self, stage_key: str) -> bool:
         """Release the mirror-leg slot a submission's admission took (B2).
@@ -1645,13 +1656,18 @@ class FederationDaemon:
                 # relay; nothing else to clean up
                 continue
             path = Path(detail["path"])
-            try:
-                if path.is_file():
+            if path.is_file():
+                # R3-2: the Frist expiration IS a consumed decision — mark
+                # before the unlink so a failed remove stays shed-eligible
+                mark_inbox_file_processed(path)
+                try:
                     path.unlink()
-            except OSError as exc:
-                log.warning(
-                    "could not remove expired task file %s: %s", path, exc,
-                )
+                except OSError as exc:
+                    log.warning(
+                        "could not remove expired task file %s: %s", path, exc,
+                    )
+                else:
+                    clear_inbox_file_processed(path)
             log.info(
                 "FAIRUSE_QUEUE_EXPIRED message_id=%s queue_key=%s — the "
                 "task file was dropped after the Frist (structured reject)",
@@ -1868,6 +1884,11 @@ class FederationDaemon:
         """
         raw = _read_json(path)
         if raw is None:
+            # R3-2: a decided-unreadable file carries its marker — the
+            # inbox rotation may reclaim it at the next overflow (the file
+            # itself is kept: every inbound writers' body arrives atomically,
+            # so unreadable here means unreadable to any pass).
+            mark_inbox_file_processed(path)
             return "skipped"
         message_id_probe = (
             str(raw.get("message_id") or "") if isinstance(raw, dict) else ""
@@ -1892,15 +1913,21 @@ class FederationDaemon:
                 self._note_sealed_no_handle(path)
                 self._fair_held.pop(message_id_probe, None)
                 return "skipped"
+            # a genuinely undecryptable body: decided junk (R3-2 marker)
+            mark_inbox_file_processed(path, message_id=message_id_probe)
             try:
                 path.unlink()
             except OSError:
                 pass
+            else:
+                clear_inbox_file_processed(path)
             self._fair_held.pop(message_id_probe, None)
             return "skipped"
         message_id = str(envelope.get("message_id") or "")
         if not message_id:
             log.warning("inbox file %s has no message_id — skipping", path.name)
+            # R3-2: decided-undeliverable (an id the guard can never claim)
+            mark_inbox_file_processed(path)
             return "skipped"
         # Replay dedupe (T-102: TTL-pruned ReplayGuard). T-103 adds a durable
         # ``mark_processed`` flag as a crash-recoverable second layer.
@@ -1908,10 +1935,15 @@ class FederationDaemon:
         # pass — the retry must not fall through as a duplicate.
         if not retry_held and not self.replay_guard.check_and_add(message_id):
             log.info("duplicate message_id=%s — ignoring", message_id)
+            # R3-2: the file was already replayed once — decided work the
+            # rotation may reclaim when its unlink below fails
+            mark_inbox_file_processed(path, message_id=message_id)
             try:
                 path.unlink()
             except OSError:
                 pass
+            else:
+                clear_inbox_file_processed(path)
             self._fair_held.pop(message_id, None)
             return "duplicate"
 
@@ -2200,10 +2232,16 @@ class FederationDaemon:
 
         # T-096: remove once processed. T-102 lifecycle keeps the *sender's*
         # outbox file until ACK; the receiver's inbox file is consumed here.
+        # R3-2: the processed marker precedes the unlink so a failed remove
+        # (or a crash in this window) leaves a reclaimable residue instead
+        # of work the rotation then destroys.
+        mark_inbox_file_processed(path, message_id=message_id)
         try:
             path.unlink()
         except OSError as exc:
             log.warning("could not remove processed inbox file %s: %s", path, exc)
+        else:
+            clear_inbox_file_processed(path)
         return action
 
     def _process_recurse(self, inbox: Path, drain_scope: str | None) -> int:

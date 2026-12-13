@@ -54,7 +54,9 @@ from fastapi.responses import JSONResponse
 from federation.ack import (
     ACK_STATUS_ACCEPTED,
     ReceiverAck,
+    clear_inbox_file_processed,
     inbox_accepted,
+    inbox_file_processed,
     inbox_rejected,
     parse_ack_body,
 )
@@ -214,7 +216,10 @@ def _rotate_inbox(
     rotation makes room for ``len(files) + reserve`` vs ``max_files`` so
     the cap holds *after* the accepted write.
 
-    Returns the number of files removed. Never deletes a fresh file.
+    Returns the number of files removed. Never deletes a fresh file, and
+    (R3-2) never an unprocessed one: a candidate is shed only when it is
+    past the grace window AND carries the drain's processed marker — an
+    ACKed backlog the daemon has not consumed yet keeps its promise.
     """
     max_files = max(1, int(max_files))
     grace = max(0.0, float(grace_seconds))
@@ -242,19 +247,27 @@ def _rotate_inbox(
     candidates = ordered[:excess]
     # F4: only files past the grace window may be shed. A candidate whose
     # stat failed is mtime-0 (ancient) → sheddable.
+    #
+    # R3-2 (Copilot-Runde 3): grace alone is not the shed contract — the
+    # candidate must also be WORK THE DRAIN ALREADY HANDLED (its processed
+    # marker). The old rotation shed ACKed but unprocessed files: the
+    # replay guard rejects the sender's re-transmissions, so shed work
+    # was lost work. Unprocessed candidates stay in the cap accounting
+    # (the 429 below counts them) and keep their processing promise.
     sheddable: list[Path] = []
     for _mtime, _name, p in candidates:
         try:
             mtime = p.stat().st_mtime
         except OSError:
             mtime = 0.0
-        if mtime < now_ts - grace:
+        if mtime < now_ts - grace and inbox_file_processed(p):
             sheddable.append(p)
     if not sheddable:
         log.warning(
             "INBOX_CAP_GRACE dir=%s cap=%d files=%d — backlog beyond the "
-            "cap but all candidates are fresher than %.0fs; refusing the "
-            "message (429)",
+            "cap but every excess candidate is either fresher than %.0fs "
+            "or still unprocessed by the drain (no processed marker); "
+            "refusing the message (429)",
             inbox_dir, max_files, len(files), grace,
         )
         raise HTTPException(
@@ -271,7 +284,11 @@ def _rotate_inbox(
             p.unlink()
             removed += 1
         except OSError as exc:
+            # the marker stays: a consumed file that refuses to leave keeps
+            # its shed candidacy for the next overflow event
             log.warning("inbox rotation: could not remove %s: %s", p, exc)
+            continue
+        clear_inbox_file_processed(p)  # the shed file's marker is stale now
     if removed:
         log.warning(
             "INBOX_ROTATED dir=%s removed=%d over cap=%d (grace=%.0fs)",

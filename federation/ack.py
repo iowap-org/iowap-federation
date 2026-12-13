@@ -72,6 +72,57 @@ log = logging.getLogger("federation.ack")
 
 
 # ---------------------------------------------------------------------------
+# R3-2 (Copilot-Runde 3): the drain's processed marker
+# ---------------------------------------------------------------------------
+
+#: Suffix of the drain's processed marker: a sidecar file next to an inbox
+#: file the worker already consumed/decided (``m-1.json`` →
+#: ``m-1.json.processed``). The inbox rotation sheds only marked candidates —
+#: an ACKed but unprocessed backlog keeps its processing promise (429, never
+#: a shed), while the residual of a consumed file (the drain's unlink failed
+#: or the process died between decide and unlink) is reclaimable by the
+#: rotation at the next overflow event.
+INBOX_PROCESSED_SUFFIX = ".processed"
+
+
+def inbox_file_processed_mark(path: Path) -> Path:
+    """The sidecar marker path for one inbox file (layout only)."""
+    return Path(str(path) + INBOX_PROCESSED_SUFFIX)
+
+
+def mark_inbox_file_processed(path: Path, *, message_id: str = "") -> bool:
+    """Mark an inbox file as consumed by the drain (best effort).
+
+    Written BEFORE the file's own unlink attempt: the marker survives as
+    the durable "already handled" fact when the unlink fails or the
+    process dies in that window — the rotation's shed-candidate contract.
+    Returns ``True`` when the marker is on disk.
+    """
+    body: dict[str, Any] = {"processed": True}
+    if message_id:
+        body["message_id"] = message_id
+    try:
+        atomic_write_json(inbox_file_processed_mark(path), body)
+        return True
+    except OSError as exc:
+        log.warning("could not mark processed inbox file %s: %s", path, exc)
+        return False
+
+
+def inbox_file_processed(path: Path) -> bool:
+    """Whether the drain already consumed/decided this inbox file."""
+    return inbox_file_processed_mark(path).exists()
+
+
+def clear_inbox_file_processed(path: Path) -> None:
+    """Best-effort removal of the marker after a successful unlink."""
+    try:
+        inbox_file_processed_mark(path).unlink()
+    except OSError as exc:
+        log.warning("could not clear processed marker of %s: %s", path, exc)
+
+
+# ---------------------------------------------------------------------------
 # Wire body schema + status constants
 # ---------------------------------------------------------------------------
 
