@@ -1109,6 +1109,11 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
     return create_listener_app(
         config,
         inbox_dir=inbox,
+        # Copilot review 2026-12-13, round 2 (A2): the same index is the
+        # listener-state's metadata index — without it the T-117 schema-pin
+        # gate, the F3 identity check and the peer-bound ACKs are dead
+        # (``state["index"]`` stayed None).
+        index=index,
         result_store=index,
         # F2: the durable replay guard lives in the same node-level
         # state.db — dedupe survives a listener restart.
