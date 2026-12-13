@@ -588,6 +588,8 @@ class FederationDaemon:
             # limit (F-02: the task_id always comes from the correlation
             # map, never the envelope, so a forged claim can only complete
             # a genuinely forwarded stage).
+            # R3-1 (Copilot-Runde 3): the binding view is ATTACHED-only —
+            # a pending (unapproved) row never completes the claim.
             sender_fp = str(
                 envelope.get("_sender_fp") or envelope.get("sender_fp") or ""
             )
