@@ -242,3 +242,122 @@ def test_c1_pending_local_task_stays_open_and_survives_restart(
     assert client2.get_task_calls == ["local-1"]
 
 
+# --------------------------------------------------------------------- #
+# D1 — catalog attribution via the verified fingerprint
+# --------------------------------------------------------------------- #
+
+
+def _exchange_envelope(clone_id: str, *, stamped: str | None = "aabbccdd") -> dict[str, Any]:
+    """A capability exchange that CLAIMS to come from ``clone_id``."""
+    from federation.exchange import EXCHANGE_TYPE
+
+    env: dict[str, Any] = {
+        "message_id": "ex-1",
+        "type": EXCHANGE_TYPE,
+        "direction": EXCHANGE_TYPE,
+        "capability": "",
+        "created_at": "2026-12-13T12:00:00+00:00",
+        "payload": {
+            "cluster_id": clone_id,
+            "offers": [
+                {"capability": "cap-hijack", "input_schema": {}, "fed": True}
+            ],
+            "subscriptions": [],
+            "routes": ["http~https://fed-z:9999"],
+        },
+        "route": "http~https://fed-b:8790",
+        "_origin": {"peer": clone_id},
+    }
+    if stamped:
+        # the plaintext stamp the arrival layer carries (listener POST or
+        # the daemon's transport-inbox decrypt): the VERIFIED sender fp.
+        env["_sender_fp"] = stamped
+    return env
+
+
+def test_d1_foreign_cluster_claim_is_rejected(
+    isolated_fs, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A valid peer-signed exchange claiming a cluster its verified
+    fingerprint is NOT bound to must not write any catalog."""
+    from federation.exchange import ExchangeManager
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    idx.upsert_pairing(
+        transport="http",
+        cluster_id="fed-a",
+        fingerprint="aabbccdd",
+        state="attached",
+        route="http~https://fed-a:8790",
+    )
+    exchange = ExchangeManager(cluster_id="fed-b", index=idx)
+    with caplog.at_level(logging.INFO):
+        assert exchange.process_exchange(_exchange_envelope("fed-z")) == "rejected"
+    # the claimed (foreign) catalog was never written, and the event is loud.
+    assert idx.exchange_state("fed-z") is None
+    assert idx.remote_offers("fed-z") == []
+    assert any("MESSAGE_REJECTED" in r.message for r in caplog.records)
+
+
+def test_d1_bound_cluster_claim_is_applied(
+    isolated_fs, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The honest case is unchanged: the claim that IS bound to the verified
+    fingerprint is applied (catalog updates)."""
+    from federation.exchange import ExchangeManager
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    idx.upsert_pairing(
+        transport="http",
+        cluster_id="fed-a",
+        fingerprint="aabbccdd",
+        state="attached",
+        route="http~https://fed-a:8790",
+    )
+    exchange = ExchangeManager(cluster_id="fed-b", index=idx)
+    with caplog.at_level(logging.INFO):
+        assert exchange.process_exchange(_exchange_envelope("fed-a")) == "exchange"
+    assert idx.exchange_state("fed-a") is not None
+    offers = idx.remote_offers("fed-a")
+    assert [o.get("capability") for o in offers] == ["cap-hijack"]
+
+
+def test_d1_plaintext_exchange_keeps_the_documented_claim_limit(
+    isolated_fs, tmp_path: Path
+) -> None:
+    """No verified stamp (legacy plaintext channel) keeps the documented
+    sender-supplied attribution (the weaker pre-D1 mode, explicitly not
+    closed by C2 — see the module docstring)."""
+    from federation.exchange import ExchangeManager
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    exchange = ExchangeManager(cluster_id="fed-b", index=idx)
+    env = _exchange_envelope("fed-a", stamped=None)
+    assert exchange.process_exchange(env) == "exchange"
+    assert idx.exchange_state("fed-a") is not None
+
+
+def test_d1_transport_inbox_decrypt_stamps_the_verified_fingerprint(
+    isolated_fs,
+) -> None:
+    """The daemon's transport-inbox decrypt must carry the SAME verified
+    fingerprint attribution the listener stamps (D1's second code site)."""
+    from federation.envelope import seal as envelope_seal
+
+    handle_a, handle_b = _two_node_v2_handles()
+    register(isolated_fs, "http")
+    d = make_routed_daemon(FakeRelayClient(), _b_config(isolated_fs), isolated_fs)
+    d._cryptos["fed-a"] = handle_b  # B opens A's sealed messages with handle_b
+    env = _forward_envelope()
+    sealed = envelope_seal(
+        handle_a, dict(env), message_id=env["message_id"], route="http~https://fed-a:8791"
+    )
+    inner = d._decrypt_inbox_file("fed-a", sealed)
+    assert inner is not None
+    assert inner["payload"] == {"prompt": "draw a cat"}
+    assert inner["_sender_fp"] == handle_a.local_fingerprint
+
+
