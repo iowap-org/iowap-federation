@@ -101,6 +101,11 @@ CREATE TABLE IF NOT EXISTS correlations (
     task_id         TEXT NOT NULL,
     stage_id        TEXT,
     created_at      TEXT NOT NULL,
+    -- C1 (Copilot-Runde 2): the flow the row belongs to — 'forward' (the
+    -- reply completes it via remote_task_id) vs 'result_return' (an inbound
+    -- task re-submitted into the local relay; the completion poll lists
+    -- exactly these rows and ships the executor result to the origin).
+    kind            TEXT NOT NULL DEFAULT 'forward',
     -- F-02: two peers can legitimately hold the same remote_task_id on a
     -- shared index — the correlation key is (remote, remote_task_id).
     PRIMARY KEY (remote, remote_task_id)
@@ -317,6 +322,16 @@ class MetadataIndex:
                 self._conn.execute(
                     "ALTER TABLE correlations "
                     "ADD COLUMN remote TEXT NOT NULL DEFAULT ''"
+                )
+            # C1 (Copilot-Runde 2): DBs created before the result-return
+            # wiring have no ``kind`` column — every row was a forward
+            # correlation. Existing rows keep ``kind = 'forward'``; the
+            # executor's submit path writes its rows with the
+            # result-return kind (the completion poll lists those only).
+            if "kind" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE correlations "
+                    "ADD COLUMN kind TEXT NOT NULL DEFAULT 'forward'"
                 )
             # T-113 migration: pairings tables created before the
             # direction split have no ``direction`` column — add it and
@@ -548,6 +563,16 @@ class MetadataIndex:
     # forward correlation (T-110)
     # ------------------------------------------------------------------ #
 
+    #: Correlation ``kind`` of the rows the FORWARD path records (the reply
+    #: completes them via ``remote_task_id``).
+    CORRELATION_KIND_FORWARD = "forward"
+    #: Correlation ``kind`` of the rows the RESULT-RETURN wiring records
+    #: (Copilot-Runde 2 — C1): an inbound federated task re-submitted into
+    #: the local relay. The daemon's completion poll iterates exactly these
+    #: rows (never the forward rows) and ships the executor's result to the
+    #: origin.
+    CORRELATION_KIND_RESULT_RETURN = "result_return"
+
     def set_correlation(
         self,
         message_id: str,
@@ -556,6 +581,7 @@ class MetadataIndex:
         stage_id: str,
         remote_task_id: str | None = None,
         remote: str | None = None,
+        kind: str = "forward",
     ) -> bool:
         """Record the stage -> task correlation for a forwarded task.
 
@@ -571,6 +597,13 @@ class MetadataIndex:
         must resolve against the same scope — without the peer key, a reply
         from one peer could complete a stage forwarded to a different peer.
         Legacy rows (``remote = ''``, pre-F-02) resolve for every scope.
+
+        ``kind`` marks the flow the row belongs to:
+        :data:`CORRELATION_KIND_FORWARD` (the default — the reply path's
+        rows, unchanged behaviour) vs
+        :data:`CORRELATION_KIND_RESULT_RETURN` (the executor's result-return
+        wiring: an inbound task re-submitted into the local relay; the
+        completion poll lists exactly these — C1).
 
         Returns ``True`` when the row was written.
         """
@@ -588,8 +621,8 @@ class MetadataIndex:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT OR REPLACE INTO correlations "
-                "(remote, remote_task_id, message_id, task_id, stage_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "(remote, remote_task_id, message_id, task_id, stage_id, created_at, kind) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     remote,
                     corr_id,
@@ -597,6 +630,7 @@ class MetadataIndex:
                     task_id,
                     stage_id,
                     _utcnow_iso(),
+                    kind or CORRELATION_KIND_FORWARD,
                 ),
             )
             return cur.rowcount > 0
@@ -638,6 +672,7 @@ class MetadataIndex:
             "stage_id": row["stage_id"],
             "created_at": row["created_at"],
             "remote": row["remote"],
+            "kind": row["kind"] if "kind" in row.keys() else "forward",
         }
 
     def delete_correlation(
@@ -664,6 +699,33 @@ class MetadataIndex:
         with self._lock:
             cur = self._conn.execute(query, params)
             return (cur.rowcount or 0) > 0
+
+    def list_open_result_returns(self) -> list[dict[str, Any]]:
+        """The open result-return correlations (C1, Copilot-Runde 2).
+
+        The executor's completion poll iterates exactly these rows (never
+        the forward path's rows): one row per inbound federated task that
+        was re-submitted into the local relay and whose result has not been
+        shipped to the origin yet. Oldest first — FIFO order for the poll.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM correlations WHERE kind = ? "
+                "ORDER BY created_at ASC",
+                (self.CORRELATION_KIND_RESULT_RETURN,),
+            ).fetchall()
+        return [
+            {
+                "remote_task_id": row["remote_task_id"],
+                "message_id": row["message_id"],
+                "task_id": row["task_id"],
+                "stage_id": row["stage_id"],
+                "created_at": row["created_at"],
+                "remote": row["remote"],
+                "kind": row["kind"],
+            }
+            for row in rows
+        ]
 
     # ------------------------------------------------------------------ #
     # results store (T-249 — the async return leg)
