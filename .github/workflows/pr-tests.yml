@@ -46,6 +46,7 @@ jobs:
     env:
       REVIEW_MODE: gate
     steps:
+      - uses: actions/checkout@v4
       - name: Await merge verdict
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
