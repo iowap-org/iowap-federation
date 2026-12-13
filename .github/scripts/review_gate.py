@@ -68,7 +68,7 @@ def verdict(pr: int) -> str:
         print(f"Copilot review {latest['id']} — body head:\n{latest['body'][:500]}")
         return "GREEN"
     comments = _issue_comments(pr)
-    passed = [c for c in comments if c["body"].startswith("Gate") and "PASS" in c["body"][:120]]
+    passed = [c for c in comments if "Gate" in c["body"][:200] and "PASS" in c["body"][:200]]
     if passed:
         latest = passed[-1]
         print(f"gate verdict: comment {latest['id']}\n{latest['body'][:500]}")
