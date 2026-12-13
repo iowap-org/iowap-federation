@@ -750,3 +750,53 @@ def test_a5_entry_boots_handshake_only_when_a_pairing_is_pending(
     assert state["index"] is not None  # A2 regression: still wired
 
 
+# ---------------------------------------------------------------------------
+# D3 — node.yaml (and the recipients writer) rest at 0600
+# ---------------------------------------------------------------------------
+def test_d3_node_yaml_writer_is_umask_proof_0600(tmp_path):
+    """D3: ``node.yaml`` (listener token + identity/sign keys) is written
+    0600 REGARDLESS of the process umask — private temp → chmod →
+    os.replace, never a rights-drop window; a weaker pre-existing mode is
+    swapped out, not widened."""
+    import os
+
+    import yaml
+
+    from federation.pairing import _write_node_yaml
+
+    raw = {"node_name": "fed-a", "federation": {"listener_token": "s3cret"}}
+    old = os.umask(0)
+    try:
+        p = tmp_path / "sub" / "node.yaml"
+        _write_node_yaml(p, raw)
+        assert (p.stat().st_mode & 0o777) == 0o600
+        assert yaml.safe_load(p.read_text()) == raw  # round-trip intact
+        p.chmod(0o644)  # a pre-existing weaker file …
+        _write_node_yaml(p, raw)
+        assert (p.stat().st_mode & 0o777) == 0o600  # … is replaced, not widened
+        assert not (tmp_path / "sub" / "node.yaml.tmp").exists()  # no leftover
+    finally:
+        os.umask(old)
+
+
+def test_d3_key_and_recipients_writers_rest_the_file_0600(tmp_path):
+    """The D3 anchors: the boot-time signing-seed writer and the
+    recipients manager both land their node.yaml at 0600 under a hostile
+    umask (the old ``tmp.write_text`` inherited it — world-readable keys)."""
+    import os
+
+    from federation.pairing import load_or_create_signing_seed
+    from federation.recipients import RecipientManager
+
+    old = os.umask(0)  # maximally permissive: the helper must not care
+    try:
+        seed_file = tmp_path / "node.yaml"
+        seed = load_or_create_signing_seed(seed_file)
+        assert len(seed) == 32
+        assert (seed_file.stat().st_mode & 0o777) == 0o600
+
+        mgr = RecipientManager(str(tmp_path / "recipients.yaml"))
+        mgr.add("fed-b", routes=("http~https://fed-b:8791",))
+        assert (mgr.path.stat().st_mode & 0o777) == 0o600
+    finally:
+        os.umask(old)

@@ -22,7 +22,6 @@ Design notes
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import yaml
@@ -71,12 +70,13 @@ class RecipientManager:
         return yaml.safe_load(self.path.read_text()) or {}
 
     def _save_raw(self, raw: dict[str, Any]) -> None:
-        """Atomically write the full config back, preserving key order."""
-        parent = self.path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(yaml.safe_dump(raw, sort_keys=False, default_flow_style=False))
-        os.replace(tmp, self.path)
+        """Atomically write the full config back (D3: mode 0600, key order
+        preserved — the same private-write primitive ``pairing`` uses)."""
+        from federation.paths import secure_private_write_text
+
+        secure_private_write_text(
+            self.path, yaml.safe_dump(raw, sort_keys=False, default_flow_style=False)
+        )
 
     def _fed_section(self, raw: dict[str, Any]) -> dict[str, Any]:
         """Return the ``federation`` section, creating an empty one if absent."""
