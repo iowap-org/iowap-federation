@@ -802,3 +802,107 @@ def test_r3_5_tokenless_daemon_keeps_an_empty_route_map(
     }
     t = d._transports["http"]
     assert getattr(t, "route_config") == {}  # the None-gate: { } stays routed
+
+
+# ---------------------------------------------------------------------------
+# R3-7a — the merge gate trusts only the anchored `Gate <n>: PASS` verdict
+# ---------------------------------------------------------------------------
+
+_GATE_SCRIPTS = Path(__file__).resolve().parents[1] / ".github" / "scripts"
+
+
+def _load_gate_module(name: str) -> Any:
+    """Import a ``.github/scripts`` module by path (stdlib-only parsers)."""
+    import importlib.util
+    import sys
+
+    scripts = str(_GATE_SCRIPTS)
+    if scripts not in sys.path:  # review_gate imports its parser sibling
+        sys.path.insert(0, scripts)
+    spec = importlib.util.spec_from_file_location(name, _GATE_SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_r3_7_gate_verdict_of_reads_the_anchored_line_only() -> None:
+    """R3-7a: the comment-format contract (the orchestrator's gate
+    comment: first non-empty line = ``Gate <n>: PASS`` or ``Gate <n>:
+    FAIL``, the last line the checked head sha) — ONLY the anchored
+    first line is a verdict. A ``PASS`` mention further down or in
+    prose that is not the anchored line is not."""
+    verdict_of = _load_gate_module("gate_verdict").verdict_of
+    sha = "aaaabbbbccccdddd1111"
+    assert verdict_of(f"Gate 4: PASS\nfindings 1–3 resolved\n{sha}") == "PASS"
+    assert verdict_of(f"Gate 4: FAIL (finding 2)\n{sha}") == "FAIL"
+    # no anchored verdict line → no verdict (never a pass)
+    assert verdict_of("") is None
+    assert verdict_of("plain findings note") is None
+    assert verdict_of(f"a note about Gate 4: PASS prose\n{sha}") is None
+    assert verdict_of(f"Gate 4 passed ✓\n{sha}") is None
+
+
+def test_r3_7_gate_verdict_of_denies_the_refusal_shapes() -> None:
+    """R3-7a: the old substring rule (``PASS`` in body[:200]) green-lit
+    refusal prose bound to the head sha — ``Gate did not PASS`` + sha
+    opened the merge. Every refusal-prefaced ``PASS`` (did not / not /
+    no longer / FAIL) reads as no- verdict, an anchored ``Gate <n>:
+    FAIL`` line anywhere in the same comment retracts a passing first
+    line, and a denial quoted under a real PASS head line is not a
+    pass either."""
+    verdict_of = _load_gate_module("gate_verdict").verdict_of
+    sha = "aaaabbbbccccdddd1111"
+    for body in (
+        f"Gate did not PASS — finding 2\n{sha}",
+        f"Gate 4 did not PASS\n{sha}",
+        f"Gate 4 not PASS yet\n{sha}",
+        f"Gate 4 no longer PASS\n{sha}",
+        f"Gate 4: FAIL — the report claimed PASS\n{sha}",
+    ):
+        assert verdict_of(body) != "PASS", body
+    # denial quoted INSIDE the head of a pass-shaped comment: no pass
+    assert (
+        verdict_of(
+            f"Gate 4: PASS\n(the earlier run said the gate did not PASS)\n{sha}"
+        )
+        is None
+    )
+    # an anchored FAIL line anywhere in the comment retracts the pass
+    assert (
+        verdict_of(f"Gate 4: PASS\n...\nGate 4: FAIL (reopened)\n{sha}") == "FAIL"
+    )
+
+
+def test_r3_7_gate_script_verdict_binds_the_exact_comment_at_the_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3-7a: the script's ``verdict()`` opens GREEN only for a comment
+    whose anchored verdict line is a ``Gate <n>: PASS`` AND whose last
+    line binds the PR's current head sha. The ``Gate did not PASS`` +
+    sha shape (the reported false positive) and a stale sha stay shut."""
+    import os as _os
+
+    _os.environ.setdefault("GITHUB_REPOSITORY", "iowap-org/iowap-node")
+    _os.environ.setdefault("GITHUB_TOKEN", "r3-7-unit-token")
+    rg = _load_gate_module("review_gate")
+    head = "aaaabbbbccccdddd1111"
+
+    def comments(pr: int) -> list[dict[str, Any]]:
+        return [
+            {"id": 1, "body": f"Gate 4: PASS\nfindings 1–2 resolved\n{head}"},
+            {"id": 2, "body": f"Gate did not PASS — finding 3\n{head}"},
+            {"id": 3, "body": "Gate 4: PASS\nfindings resolved\n9999888877776666"},
+            {"id": 4, "body": f"Gate 4: PASS\n...\nGate 4: FAIL (reopened)\n{head}"},
+        ]
+
+    monkeypatch.setattr(rg, "_issue_comments", comments)
+    monkeypatch.setattr(rg, "_pr_heads", lambda pr: [head])
+    assert rg.verdict(3) == "GREEN"  # comment 1: anchored PASS + head sha
+    for cid in (2, 3, 4):  # denial prose, stale sha, FAIL retraction
+
+        def only(pr: int) -> list[dict[str, Any]]:
+            return [c for c in comments(pr) if c["id"] == cid]
+
+        monkeypatch.setattr(rg, "_issue_comments", only)
+        assert rg.verdict(3) == "", cid
