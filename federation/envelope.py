@@ -68,6 +68,16 @@ from federation.crypto import (
 
 log = logging.getLogger("federation.envelope")
 
+#: The plaintext envelope ``type`` of the async return leg (Concept step 5,
+#: T-249): results travel as their OWN message over the same encrypted
+#: channel — the receiving node picks them up whenever they arrive, not in
+#: answer to a request it is still waiting for. The sync reply path
+#: (``direction == "reply"`` completing a claimed stage via the durable
+#: state.db correlation, T-110) stays untouched: the inbox processor treats
+#: ``type == "result"`` the same way as ``direction == "reply"`` and only
+#: the *no open stage* fallthrough persists the result for polling.
+RESULT_TYPE = "result"
+
 # ---------------------------------------------------------------------------
 # Envelope versioning
 # ---------------------------------------------------------------------------

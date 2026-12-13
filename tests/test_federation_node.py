@@ -185,6 +185,8 @@ def make_daemon(
     forward_caps: list[str] | None = None,
     transport_factory=None,
     base_dir: Path | None = None,
+    index=None,
+    result_store=None,
 ) -> FederationDaemon:
     return FederationDaemon(
         client,
@@ -193,6 +195,8 @@ def make_daemon(
         forward_caps=forward_caps or ["image.gen"],
         transport_factory=transport_factory,
         base_dir=base_dir or isolated_fs,
+        index=index,
+        result_store=result_store,
     )
 
 
@@ -1819,3 +1823,370 @@ def test_inbox_drain_dual_reads_v1_with_warning(
     assert any(
         "v2-only" in r.message for r in caplog.records
     )
+
+
+# --------------------------------------------------------------------- #
+# T-249 — the asynchronous return leg (results travel as their own message)
+# --------------------------------------------------------------------- #
+
+
+def _two_node_v2_handles():
+    """Full-duplex v2 key pairs for the A⇄B sealed channel: each handle
+    seals with its own side's seed and opens with its own static key."""
+    from federation.crypto import (
+        V2Crypto,
+        generate_keypair,
+        generate_signing_keypair,
+    )
+
+    a_static_pk, a_static_sk = generate_keypair()
+    b_static_pk, b_static_sk = generate_keypair()
+    a_sign_pk, a_seed = generate_signing_keypair()
+    b_sign_pk, b_seed = generate_signing_keypair()
+    handle_a = V2Crypto(
+        static_sk=a_static_sk, sign_seed=a_seed,
+        remote_static_pk=b_static_pk, remote_sign_pk=b_sign_pk,
+    )
+    handle_b = V2Crypto(
+        static_sk=b_static_sk, sign_seed=b_seed,
+        remote_static_pk=a_static_pk, remote_sign_pk=a_sign_pk,
+    )
+    return handle_a, handle_b
+
+
+def _hop(base_from: Path, name: str, base_to: Path, opener=None) -> None:
+    """The transport hop: move every file from one side's outbox into the
+    other side's inbox — the transports move opaque bytes. On the wire the
+    envelopes are sealed; the transport (route crypto, like the listener's
+    POST handler) opens them at arrival and writes the plaintext envelope
+    into the inbox — what the daemon's inbox processor drains."""
+    inbox = base_to / "federation" / "inbox" / name
+    inbox.mkdir(parents=True, exist_ok=True)
+    for f in list((base_from / "federation" / "outbox" / name).rglob("*.json")):
+        body = json.loads(f.read_text())
+        if opener is not None:
+            from federation.envelope import open as envelope_open
+
+            body, _header = envelope_open(opener, body)
+        (inbox / f"{body['message_id']}.json").write_text(json.dumps(body))
+        f.unlink()
+
+
+def test_result_envelope_is_a_standalone_message(
+    fake_client, fed_config, isolated_fs
+):
+    """T-249: the async return leg — a result is its OWN message (fresh
+    message_id, reply direction), not an answer inside an open round trip."""
+    from federation.envelope import RESULT_TYPE
+
+    d = make_daemon(fake_client, fed_config, isolated_fs)
+    env = d._build_result_envelope(
+        capability="image.gen",
+        remote_task_id="st-10",
+        payload={"answer": "a cat, drawn"},
+    )
+    assert env["type"] == RESULT_TYPE
+    assert env["direction"] == "reply"
+    assert env["capability"] == "image.gen"
+    assert env["remote_task_id"] == "st-10"
+    assert env["payload"] == {"answer": "a cat, drawn"}
+    assert env["message_id"]  # fresh jti — the dedupe key
+    assert env["created_at"]
+    # provenance: the executor's cluster decides the reply scope on arrival
+    assert env["_origin"]["peer"] == "fed-a"
+    # a result without its correlation id cannot travel — the origin's
+    # stage id is the key the originator correlates on
+    with pytest.raises(ValueError):
+        d._build_result_envelope(
+            capability="image.gen", remote_task_id="", payload={}
+        )
+
+
+def test_result_write_point_seals_and_queues_the_own_message(
+    fake_client, isolated_fs
+):
+    """T-249: the executor's return leg rides the same sealed channel —
+    the outbox file is v2-sealed at the write point, queued in the
+    lifecycle (no correlation of its own), and the counter moves."""
+    register(isolated_fs, "http")
+    sender, receiver, b_pk = _v2_pairing()
+    from federation.crypto import encode_public_key
+    from federation.envelope import open as envelope_open
+
+    cfg = NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(
+                id="fed-b",
+                age_recipient=encode_public_key(b_pk),
+                routes=("http~https://fed-b:8791",),
+            )
+        ],
+    )
+    d = make_routed_daemon(fake_client, cfg, isolated_fs, FakeTransport())
+    d.crypto_factory = lambda r: sender
+    env = d._build_result_envelope(
+        capability="image.gen",
+        remote_task_id="st-1",
+        payload={"answer": "a cat, drawn"},
+    )
+    recipient = d.fed_config.recipients[0]
+    mid = d._write_result_file(recipient, "http~https://fed-b:8791", env)
+    assert mid == env["message_id"]
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    (file,) = list(outbox.rglob("*.json"))
+    raw = file.read_text()
+    assert "a cat, drawn" not in raw  # sealed BEFORE the transport touches it
+    sealed = json.loads(raw)
+    assert sealed["v"] == 2
+    assert sealed["route"] == "http~https://fed-b:8791"  # routing stays clear
+    assert sealed["message_id"] == env["message_id"]
+    # the executor opens it with its own handle
+    inner, header = envelope_open(receiver, sealed)
+    assert inner["type"] == "result"
+    assert inner["payload"] == {"answer": "a cat, drawn"}
+    assert inner["_origin"]["peer"] == "fed-a"
+    assert header["route"] == "http~https://fed-b:8791"
+    assert d.results_sent == 1
+
+
+def test_result_write_point_size_gate_is_terminal(
+    fake_client, fed_config, isolated_fs
+):
+    """Symmetric to the forward: a result the transport structurally cannot
+    carry is a terminal condition — refused with no file written."""
+    register(isolated_fs, "http", max_task_bytes=16)
+    d = make_routed_daemon(fake_client, fed_config, isolated_fs, FakeTransport())
+    env = d._build_result_envelope(
+        capability="image.gen",
+        remote_task_id="st-1",
+        payload={"answer": "x" * 200},
+    )
+    recipient = d.fed_config.recipients[0]
+    with pytest.raises(TaskTooLargeForRoute):
+        d._write_result_file(recipient, "http~https://fed-b:8791", env)
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    assert not any(outbox.rglob("*.json"))
+    assert d.results_sent == 0
+
+
+def test_async_result_without_open_stage_is_persisted(
+    fake_client, fed_config, isolated_fs, tmp_path, caplog
+):
+    """T-249 acceptance: a result arriving with NO open stage lands anyway
+    — persisted into the node-level state.db (persist + poll), logged, and
+    the sync-stage bookkeeping stays untouched."""
+    import logging
+
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    d = make_daemon(fake_client, fed_config, isolated_fs, index=idx)
+    env = {
+        "message_id": "m-result-late", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "st-ghost",
+        "payload": {"answer": "late"},
+        "_origin": {"peer": "fed-b", "stage_id": "st-ghost", "task_id": ""},
+    }
+    f = _write_transport_inbox("http", isolated_fs, env)
+    with caplog.at_level(logging.INFO):
+        action = d._process_inbox_file("fed-b", f)
+    assert action == "persisted"
+    stored = idx.get_result("m-result-late")
+    assert stored is not None
+    assert stored["remote_task_id"] == "st-ghost"
+    assert stored["remote"] == "fed-b"
+    assert stored["capability"] == "image.gen"
+    assert stored["result"]["payload"] == {"answer": "late"}
+    # the orphan leg never completes a stage
+    assert fake_client.complete_calls == []
+    assert any("RESULT_PERSISTED" in r.message for r in caplog.records)
+    assert d.results_persisted == 1
+
+
+def test_async_result_without_correlation_id_is_persisted(
+    fake_client, fed_config, isolated_fs, tmp_path, caplog
+):
+    """A result whose envelope carries no correlation id at all still lands
+    when the store is wired — keyed by its own message_id."""
+    import logging
+
+    from federation.index import MetadataIndex
+
+    idx = MetadataIndex(tmp_path / "state" / "state.db")
+    d = make_daemon(fake_client, fed_config, isolated_fs, index=idx)
+    env = {
+        "message_id": "m-result-noname", "type": "result",
+        "direction": "reply", "capability": "image.gen",
+        "payload": {"answer": "later"},
+        "_origin": {"peer": "fed-b", "stage_id": "", "task_id": ""},
+    }
+    f = _write_transport_inbox("http", isolated_fs, env)
+    with caplog.at_level(logging.INFO):
+        assert d._process_inbox_file("fed-b", f) == "persisted"
+    stored = idx.get_result("m-result-noname")
+    assert stored is not None
+    assert stored["remote_task_id"] == ""
+    assert stored["result"]["payload"] == {"answer": "later"}
+    assert fake_client.complete_calls == []
+
+
+def test_milestone_forwarded_task_result_travels_as_own_message_whenever_it_arrives(
+    isolated_fs, tmp_path
+):
+    """Concept Schritt 5 (verbatim Satz): ein forwarded Task liefert sein
+    Result über denselben asynchronen Kanal, wann immer es ankommt — auch
+    nach Restart des sendenden Node (state.db-Korrelation)."""
+    from federation.index import MetadataIndex
+    from federation.lifecycle import MessageState
+
+    register(isolated_fs, "http")
+    handle_a, handle_b = _two_node_v2_handles()
+
+    # -- node A (originator): claims the federated stage and writes the
+    #    forward envelope into the route's sealed transport outbox.
+    client_a = FakeRelayClient()
+    client_a._claims = [
+        {
+            "stage_id": "st-10", "task_id": "tk-10",
+            "capability": "image.gen", "payload": {"prompt": "draw a cat"},
+        }
+    ]
+    cfg_a = NodeConfig(
+        node_name="fed-a",
+        recipients=[
+            Recipient(
+                id="fed-b", age_recipient="",
+                routes=("http~https://fed-b:8791",),
+            )
+        ],
+    )
+    db = tmp_path / "state" / "state.db"
+    d_a = FederationDaemon(
+        client_a, {"heartbeat_interval": 30}, fed_config=cfg_a,
+        forward_caps=["image.gen"], base_dir=isolated_fs,
+        transport_factory=lambda m: FakeTransport(),
+        index=MetadataIndex(db), crypto_factory=lambda r: handle_a,
+    )
+    d_a.registry.reconcile()
+    d_a._claim_and_forward("image.gen")
+    assert d_a.tasks_forwarded == 1
+
+    # -- the transport hop: the sealed file arrives in B's inbox whenever
+    #    the channel delivers it (opened at arrival, like the listener).
+    outbox = isolated_fs / "federation" / "outbox" / "http"
+    (forward_file,) = [p for p in outbox.rglob("*.json")]
+    assert json.loads(forward_file.read_text())["v"] == 2  # sealed on the wire
+    _hop(isolated_fs, "http", isolated_fs, opener=handle_b)
+    inbox = isolated_fs / "federation" / "inbox" / "http"
+    (forward_file_path,) = list(inbox.glob("*.json"))
+    forward_mid = json.loads(forward_file_path.read_text())["message_id"]
+
+    # -- node B (executor): re-submits the task into its own relay.
+    client_b = FakeRelayClient()
+    cfg_b = NodeConfig(
+        node_name="fed-b",
+        recipients=[
+            Recipient(
+                id="fed-a", age_recipient="",
+                routes=("http~https://fed-a:8790",),
+            )
+        ],
+    )
+    d_b = FederationDaemon(
+        client_b, {"heartbeat_interval": 30}, fed_config=cfg_b,
+        forward_caps=[], base_dir=isolated_fs,
+        transport_factory=lambda m: FakeTransport(),
+        crypto_factory=lambda r: handle_b,
+    )
+    d_b.registry.reconcile()
+    d_b._cryptos["fed-a"] = handle_b
+    assert d_b._process_inbox_file(
+        None, inbox / f"{forward_mid}.json"
+    ) == "submitted"
+    submitted_payload = client_b.submit_calls[0][1]
+    assert submitted_payload["remote_task_id"] == "st-10"
+    assert not (inbox / f"{forward_mid}.json").exists()  # consumed
+
+    # -- B finishes the work LATE: the result travels back as its own
+    #    message over the SAME sealed channel.
+    result_mid = d_b._write_result_file(
+        cfg_b.recipients[0], "http~https://fed-a:8790",
+        d_b._build_result_envelope(
+            capability="image.gen", remote_task_id="st-10",
+            payload={"answer": "a cat, drawn"},
+        ),
+    )
+    assert result_mid
+    assert d_b.results_sent == 1
+
+    # -- the originator RESTARTS before the result lands: a fresh daemon
+    #    instance over the same state.db (the RAM correlation is gone).
+    client_a_after = FakeRelayClient()
+    idx_after = MetadataIndex(db)
+    d_a2 = FederationDaemon(
+        client_a_after, {"heartbeat_interval": 30}, fed_config=cfg_a,
+        forward_caps=["image.gen"], base_dir=isolated_fs,
+        transport_factory=lambda m: FakeTransport(),
+        index=idx_after, crypto_factory=lambda r: handle_a,
+    )
+    d_a2.registry.reconcile()
+    d_a2._cryptos["fed-b"] = handle_a
+    _hop(isolated_fs, "http", isolated_fs, opener=handle_a)
+    assert d_a2._process_inbox_file(
+        None, inbox / f"{result_mid}.json"
+    ) == "completed"
+    assert client_a_after.complete_calls == [
+        ("tk-10", "st-10", {"answer": "a cat, drawn"}),
+    ]
+    assert d_a2.stages_completed == 1
+    # the correlation is consumed (D-06) + the forward message advanced
+    assert idx_after.resolve_correlation("st-10", remote="fed-b") is None
+    fwd = idx_after.get_by_remote_task_id("st-10", remote="fed-b")
+    assert fwd is not None
+    assert fwd["state"] == MessageState.COMPLETED.value
+    # a completed result is not ALSO parked in the results store
+    assert idx_after.get_result(result_mid) is None
+
+
+def test_milestone_orphan_result_is_persisted_and_pollable(
+    fake_client, fed_config, isolated_fs, tmp_path
+):
+    """T-249 acceptance: a result without an open stage lands anyway —
+    persisted, never silently dropped — and the now-real
+    ``GET /fed/v1/results/{id}`` serves it afterwards."""
+    from fastapi.testclient import TestClient
+
+    from federation.index import MetadataIndex
+    from federation.listener import create_listener_app
+
+    idx = MetadataIndex(tmp_path / "results" / "state.db")
+    d = make_daemon(fake_client, fed_config, isolated_fs, index=idx)
+    env = {
+        "message_id": "m-orphan", "type": "result", "direction": "reply",
+        "capability": "image.gen", "remote_task_id": "st-ghost",
+        "payload": {"answer": "late"},
+        "_origin": {"peer": "fed-b", "stage_id": "st-ghost", "task_id": ""},
+    }
+    f = _write_transport_inbox("http", isolated_fs, env)
+    assert d._process_inbox_file("fed-b", f) == "persisted"
+
+    app = create_listener_app(
+        NodeConfig(
+            node_name="fed-a",
+            recipients=[],
+            listener_token="fed_t_secret",
+        ),
+        inbox_dir=tmp_path / "inbox",
+        result_store=idx,
+    )
+    c = TestClient(app)
+    auth = {"Authorization": "Bearer fed_t_secret"}
+    r = c.get("/fed/v1/results/m-orphan", headers=auth)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["message_id"] == "m-orphan"
+    assert body["remote_task_id"] == "st-ghost"
+    assert body["result"]["payload"] == {"answer": "late"}
+    # unknown ids are a clean 404 (bearer-checked, not a 501 any more)
+    assert c.get("/fed/v1/results/nope", headers=auth).status_code == 404

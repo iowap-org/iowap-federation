@@ -190,6 +190,22 @@ CREATE TABLE IF NOT EXISTS fairuse_counters (
 );
 CREATE INDEX IF NOT EXISTS idx_fairuse_counters_key
     ON fairuse_counters(cluster, capability);
+-- T-249: the async return leg — a result arriving with no open stage is
+-- PERSISTED (never silently dropped) and becomes pollable via
+-- GET /fed/v1/results/{id}. Keyed by the result message's own
+-- ``message_id`` (the wire jti); ``remote_task_id`` carries the originator's
+-- stage id so that side can also poll by correlation. ``payload`` stores
+-- the full plaintext envelope (the result message itself).
+CREATE TABLE IF NOT EXISTS results (
+    message_id     TEXT PRIMARY KEY,
+    remote_task_id TEXT NOT NULL DEFAULT '',
+    remote         TEXT NOT NULL DEFAULT '',
+    capability     TEXT,
+    payload        TEXT,
+    received_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_results_remote_task_id
+    ON results(remote_task_id);
 """
 
 
@@ -635,6 +651,86 @@ class MetadataIndex:
         with self._lock:
             cur = self._conn.execute(query, params)
             return (cur.rowcount or 0) > 0
+
+    # ------------------------------------------------------------------ #
+    # results store (T-249 — the async return leg)
+    # ------------------------------------------------------------------ #
+
+    def set_result(
+        self,
+        message_id: str,
+        *,
+        remote_task_id: str = "",
+        remote: str = "",
+        capability: str = "",
+        envelope: dict[str, Any],
+    ) -> None:
+        """Persist a result message with no open stage (T-249).
+
+        A result that arrives whenever it suits the channel — with no
+        correlation left to resolve — must LAND, not be dropped: the row is
+        keyed by the result message's own ``message_id`` and is served by
+        ``GET /fed/v1/results/{id}`` afterwards (persist + poll;
+        ``envelope`` is the full plaintext result message). An idempotent
+        upsert: a re-delivered message (after the replay guard's TTL) stores
+        the same row again.
+        """
+        if not message_id:
+            raise ValueError("message_id must be non-empty")
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO results "
+                "(message_id, remote_task_id, remote, capability, payload, received_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    message_id,
+                    remote_task_id,
+                    remote,
+                    capability or None,
+                    json.dumps(envelope, sort_keys=True, separators=(",", ":")),
+                    _utcnow_iso(),
+                ),
+            )
+
+    def get_result(self, lookup_id: str) -> dict[str, Any] | None:
+        """Fetch a persisted result (T-249).
+
+        ``lookup_id`` is the result message's own ``message_id``; when no
+        such row exists the store falls back to the originator's
+        ``remote_task_id`` (the stage id it correlates on — the originator
+        never saw the executor's message id), newest first.
+
+        Returns the stored record as
+        ``{message_id, remote_task_id, remote, capability, result, received_at}``
+        (``result`` = the decrypted plaintext envelope). ``None`` when the
+        id is unknown.
+        """
+        if not lookup_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM results WHERE message_id = ?", (lookup_id,)
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM results WHERE remote_task_id = ? "
+                    "ORDER BY received_at DESC, message_id ASC LIMIT 1",
+                    (lookup_id,),
+                ).fetchone()
+        if row is None:
+            return None
+        try:
+            envelope = json.loads(row["payload"]) if row["payload"] else {}
+        except (json.JSONDecodeError, TypeError):  # noqa: BLE001 — never 500 on a corrupt row
+            envelope = {}
+        return {
+            "message_id": row["message_id"],
+            "remote_task_id": row["remote_task_id"],
+            "remote": row["remote"],
+            "capability": row["capability"],
+            "result": envelope,
+            "received_at": row["received_at"],
+        }
 
     # ------------------------------------------------------------------ #
     # aggregate queries

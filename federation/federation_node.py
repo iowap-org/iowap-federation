@@ -19,7 +19,10 @@ Architecture (threads, mirrors ``nodes.common.node_daemon``)::
               ``task``/``forward`` message is re-submitted as a normal task
               into the local relay (``submit_simple_task``); a
               ``result``/``reply`` message completes the originator's own
-              stage (correlated via ``remote_task_id``).
+              stage when the correlation resolves (the sync path, T-110) —
+              and a result with NO open stage still lands: it is persisted
+              into the node-level results store and becomes pollable via
+              ``GET /fed/v1/results/{id}`` (the async return leg, T-249).
 
 T-118 address model: the daemon does NOT know peers. It knows the
 configured **recipients** (``federation.recipients``: id, age key, routes
@@ -59,6 +62,7 @@ from typing import Any, Callable, Protocol
 from federation.config import NodeConfig, Recipient, load_node_config
 from federation.crypto import Crypto, CryptoError, V2Crypto
 from federation.envelope import (
+    RESULT_TYPE,
     _is_v2_envelope,
     open as envelope_open,
     seal as envelope_seal,
@@ -250,6 +254,7 @@ class FederationDaemon:
         registry: TransportRegistry | None = None,     # T-109 transport registry
         pairing: "PairingManager | None" = None,       # T-113 pairing gate
         exchange: "ExchangeManager | None" = None,     # T-114 capability exchange
+        result_store: "MetadataIndex | None" = None,   # T-249 async return leg
     ) -> None:
         self.client = client
         self.cfg = cfg
@@ -378,6 +383,15 @@ class FederationDaemon:
         self.exchanges_sent = 0
         self.exchanges_received = 0
         self.exchanges_deduped = 0
+
+        # T-249: the async return leg. ``result_store`` decides where a
+        # result arriving with NO open stage lands (persist + poll; the
+        # listener's GET /fed/v1/results/{id} serves it). Defaults to the
+        # metadata index -- production wires the node-level state.db as
+        # both (one durable source like the fair-use counters, T-121).
+        self._result_store = result_store if result_store is not None else index
+        self.results_persisted = 0
+        self.results_sent = 0
 
         # Observability counters (status file / smoke test).
         self.tasks_forwarded = 0
@@ -520,6 +534,214 @@ class FederationDaemon:
         if not drain_scope or drain_scope == _SELF_REMOTE:
             return str((envelope.get("_origin") or {}).get("peer") or "")
         return drain_scope
+
+    # ------------------------------------------------------------------ #
+    # The async return leg (T-249) — results as their own message
+    # ------------------------------------------------------------------ #
+
+    def _persist_unclaimed_result(
+        self,
+        message_id: str,
+        envelope: dict[str, Any],
+        capability: str,
+        resolved_scope: str,
+        drain_scope: str | None,
+    ) -> str:
+        """Land a result that arrived with no open stage (T-249).
+
+        The node picks up results ``whenever they arrive`` — with the
+        correlation already consumed (a raced cleanup), a lost forward row
+        or a purged index, there is nothing to complete any more, but the
+        result itself is WORK: it is persisted into the node-level results
+        store (one durable source, like the fair-use counters) and becomes
+        pollable via ``GET /fed/v1/results/{id}`` (the listener serves it).
+        Never a silent drop: the landing is logged (``RESULT_PERSISTED``)
+        and mirrored into the status file.
+
+        Returns ``"persisted"`` when stored; the prior ``"skipped"``
+        behaviour stays for nodes without a store (an index-less daemon
+        keeps the T-096 semantics — the log line names the store gap).
+        """
+        store = self._result_store
+        if store is None:
+            log.warning(
+                "RESULT_UNCLAIMED message_id=%s — no result store wired; "
+                "the result has no open stage and is not persisted "
+                "(wire index/result_store to the node-level state.db, T-249)",
+                message_id,
+            )
+            return "skipped"
+        try:
+            store.set_result(
+                message_id,
+                remote_task_id=str(envelope.get("remote_task_id") or ""),
+                remote=resolved_scope or drain_scope or "",
+                capability=capability or str(envelope.get("capability") or ""),
+                envelope=envelope,
+            )
+        except Exception as exc:  # noqa: BLE001 — the store must not kill the drain
+            log.error(
+                "RESULT_PERSIST_FAILED message_id=%s: %s", message_id, exc
+            )
+            return "skipped"
+        self.results_persisted += 1
+        log.info(
+            "RESULT_PERSISTED message_id=%s remote_task_id=%s scope=%s — "
+            "result arrived without an open stage; kept for polling "
+            "(GET /fed/v1/results/%s)",
+            message_id,
+            str(envelope.get("remote_task_id") or "-"),
+            resolved_scope or drain_scope or "-",
+            message_id,
+        )
+        if self.index is not None:
+            try:
+                self.index.mark_processed(message_id)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("index mark_processed %s: %s", message_id, exc)
+        return "persisted"
+
+    def _build_result_envelope(
+        self,
+        *,
+        capability: str,
+        remote_task_id: str,
+        payload: dict[str, Any] | None = None,
+        route: str = "",
+    ) -> dict[str, Any]:
+        """Build the result message of the async return leg (T-249).
+
+        The result travels as its OWN message over the same channel the
+        forward went out on: a fresh ``message_id`` (the receiver-side
+        dedupe key), ``type=`` :data:`~federation.envelope.RESULT_TYPE`,
+        ``direction=`` ``reply``. ``remote_task_id`` carries the
+        the originator's stage id (the correlation the originator recorded at
+        forward time) — a missing id cannot travel: without it the
+        originator has nothing to resolve the landing against.
+
+        ``_origin`` carries the executor's provenance: ``peer`` decides the
+        reply scope on arrival (``_correlation_scope``), ``stage_id``
+        mirrors the correlation id for log readability.
+        """
+        if not remote_task_id:
+            raise ValueError(
+                "remote_task_id must be non-empty — a result without its "
+                "correlation id cannot be routed back by the originator"
+            )
+        return {
+            "message_id": str(uuid.uuid4()),
+            "type": RESULT_TYPE,
+            "direction": "reply",
+            "capability": capability,
+            "remote_task_id": remote_task_id,
+            "created_at": _utcnow_str(),
+            "payload": dict(payload or {}),
+            "route": route,
+            "_origin": {
+                "peer": self.fed_config.node_name,
+                "stage_id": remote_task_id,
+                "task_id": "",
+            },
+        }
+
+    def _write_result_file(
+        self, recipient: Recipient, route: str, envelope: dict[str, Any]
+    ) -> str | None:
+        """Write the result message into the route's transport outbox (T-249).
+
+        The executor's return leg mirrors ``_write_forward_file`` (same
+        gate, same seal-at-write-point) minus the correlation bookkeeping:
+        the originator owns the correlation, the executor only ships the
+        result. Returns the ``message_id`` (``None`` when the route is not
+        backed by a registered transport). Raises
+        :class:`~federation.errors.TaskTooLargeForRoute` when the payload
+        exceeds the manifest (terminal, like the forward); a seal failure
+        is never a plaintext fallback — it raises.
+        """
+        manifest = self.registry.route_for(route)
+        if manifest is None:
+            log.warning(
+                "route %r has no registered transport — result not written",
+                route,
+            )
+            return None
+        _t_inbox, outbox = transport_dirs(manifest.name)[:2]
+        if not outbox.is_dir():
+            log.error(
+                "transport %r is registered but its outbox directory is "
+                "missing — re-register the transport to recreate it",
+                manifest.name,
+            )
+            return None
+        envelope["route"] = route
+        message_id = envelope["message_id"]
+        # Same metric as the forward (decision D-09): the serialized
+        # plaintext payload, checked BEFORE the seal.
+        limit = manifest.max_task_bytes
+        if limit is not None:
+            size = len(json.dumps(
+                envelope.get("payload") or {}, sort_keys=True
+            ).encode("utf-8"))
+            if size > limit:
+                raise TaskTooLargeForRoute(route, size, limit)
+        dest = self._outbox_path(outbox, message_id)
+        crypto = self._ensure_recipient_crypto(recipient)
+        writable: dict[str, Any] = envelope
+        if crypto is not None:
+            try:
+                writable = envelope_seal(crypto, envelope, route=route)
+            except Exception as exc:  # noqa: BLE001 — never fall back to plaintext
+                log.error(
+                    "result seal failed for %s (route %s, recipient %s): %s "
+                    "— refusing to write it in plaintext",
+                    message_id, route, recipient.id, exc,
+                )
+                raise
+        atomic_write_json(dest, writable)
+        lc = Lifecycle(message_id=message_id, state=MessageState.CREATED)
+        try:
+            self.lifecycle.register(lc)
+            emit_event(
+                "MESSAGE_CREATED",
+                message_id=message_id,
+                recipient=recipient.id,
+                route=route,
+                capability=envelope["capability"],
+                stage=str((envelope.get("_origin") or {}).get("stage_id") or ""),
+            )
+            lc.queued()
+        except ValueError:
+            lc = self.lifecycle.get(message_id)
+            if lc is not None:
+                try:
+                    lc.queued()
+                except Exception:  # noqa: BLE001
+                    pass
+        # T-249: mirror the result message's metadata into the index. No
+        # correlation: the result message is not a forward the originator
+        # completes by — the ORIGINATOR's correlation already exists there.
+        if self.index is not None:
+            try:
+                self.index.insert(
+                    message_id,
+                    state=MessageState.QUEUED,
+                    type=RESULT_TYPE,
+                    remote=recipient.id,
+                    capability=envelope.get("capability"),
+                    remote_task_id=envelope.get("remote_task_id"),
+                    created_at=envelope.get("created_at"),
+                )
+                self.index.update_state(message_id, MessageState.QUEUED)
+            except Exception as exc:  # noqa: BLE001 — index must not break the flow
+                log.warning("index insert failed for %s: %s", message_id, exc)
+        self.results_sent += 1
+        log.info(
+            "MESSAGE_CREATED message_id=%s recipient=%s route=%s capability=%s "
+            "type=result (async return leg, stage=%s)",
+            message_id, recipient.id, route, envelope["capability"],
+            str((envelope.get("_origin") or {}).get("stage_id") or ""),
+        )
+        return message_id
 
     def _build_forward_envelope(
         self,
@@ -1136,9 +1358,11 @@ class FederationDaemon:
         """Process a single inbox file. Returns the action taken or ``None``.
 
         Actions: ``"submitted"`` (forward → local task), ``"completed"``
-        (reply → complete our stage), ``"duplicate"`` (replay),
-        ``"held"`` (queued: the fair-use budget exhausted — the file stays
-        until the sweep resolves or the Frist expires it), ``"skipped"``.
+        (reply → complete our stage), ``"persisted"`` (result with no open
+        stage → kept in the results store for polling, T-249),
+        ``"duplicate"`` (replay), ``"held"`` (queued: the fair-use budget
+        exhausted — the file stays until the sweep resolves or the Frist
+        expires it), ``"skipped"``.
 
         ``drain_scope`` is the attribute the channel gives us: the recipient
         id for the legacy per-recipient dirs, ``"_self"`` for the listener
@@ -1321,15 +1545,19 @@ class FederationDaemon:
                     message_id, exc,
                 )
                 action = "skipped"
-        elif direction == "reply" or etype == "result":
-            # A forwarded task's result came back → complete our stage.
+        elif direction == "reply" or etype == RESULT_TYPE:
+            # T-249 — the return leg. The async form: results travel as
+            # their own message over the same channel and are picked up
+            # whenever they arrive, not only in answer to a request we are
+            # still waiting for. With a resolvable correlation this IS the
+            # sync path (unchanged: complete the stage); without one the
+            # result still lands — persisted for polling, never dropped.
             remote_task_id = str(envelope.get("remote_task_id") or "")
             if not remote_task_id:
-                log.warning(
-                    "reply message_id=%s has no remote_task_id — cannot complete",
-                    message_id,
+                action = self._persist_unclaimed_result(
+                    message_id, envelope, capability, resolved_scope,
+                    drain_scope,
                 )
-                action = "skipped"
             else:
                 # F-02: resolve the correlation durably (index = source of
                 # truth, RAM = cache), SCOPED to the reply's sender. Index
@@ -1362,12 +1590,13 @@ class FederationDaemon:
                             if not task_id:
                                 task_id = ram_task_id
                 if not task_id:
-                    log.warning(
-                        "reply message_id=%s remote_task_id=%s scope=%s "
-                        "not in correlation map",
-                        message_id, remote_task_id, resolved_scope or "-",
+                    # T-249: no open stage (the correlation is gone — raced
+                    # cleanup, a lost forward row, a purged index) does NOT
+                    # lose the result: persist + poll.
+                    action = self._persist_unclaimed_result(
+                        message_id, envelope, capability, resolved_scope,
+                        drain_scope,
                     )
-                    action = "skipped"
                 else:
                     # In-flight bookkeeping only for a real correlation: a
                     # reply that resolves nothing has consumed no stage
@@ -1691,6 +1920,11 @@ class FederationDaemon:
             "tasks_forwarded": self.tasks_forwarded,
             "tasks_submitted": self.tasks_submitted,
             "stages_completed": self.stages_completed,
+            # T-249: the async return leg observability.
+            "results": {
+                "sent": self.results_sent,
+                "persisted": self.results_persisted,
+            },
             # T-113: the pairing gate summary (all zeros without a gate).
             "pairings": (
                 self.pairing.pairing_counts() if self.pairing is not None
@@ -2518,6 +2752,14 @@ def main(argv: list[str] | None = None) -> int:
         transport_factory=_build_transport_factory(cfg),
         pairing=pairing,
         exchange=exchange,
+        # T-249: the node-level state.db is also the metadata index (T-110:
+        # the reply correlation must survive a restart in production, not
+        # only in the tests that wire it explicitly — the async return leg
+        # completes stages through this same durable source) and the results
+        # store of the async return leg. One durable source per concern,
+        # sharing the fair-use counters' db (T-121).
+        index=pairing_store,
+        result_store=pairing_store,
         # T-113: the handshake provides the recipient key (pinned after the
         # relay's approval); the manual ``age_recipient`` stays the fallback.
         # T-111: the signing seed upgrades a pinned pairing to the v2

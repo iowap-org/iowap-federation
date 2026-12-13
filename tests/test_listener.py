@@ -657,3 +657,88 @@ def test_inbox_without_crypto_keeps_the_legacy_plaintext_mode(tmp_path):
     )
     assert r.status_code == 202
     assert (tmp_path / "inbox" / "plain-2.json").exists()
+
+
+# --------------------------------------------------------------------- #
+# /fed/v1/results/{id} — real (T-249, the async return leg)
+# --------------------------------------------------------------------- #
+
+
+_RESULT_ENVELOPE = {
+    "message_id": "res-1", "type": "result", "direction": "reply",
+    "capability": "image.gen@fed-b", "remote_task_id": "st-9",
+    "created_at": "2026-12-13T00:00:00+00:00",
+    "payload": {"answer": "late"},
+}
+
+
+def _result_index(tmp_path: Path):
+    from federation.index import MetadataIndex
+
+    return MetadataIndex(tmp_path / "results" / "state.db")
+
+
+def test_results_served_from_result_store(tmp_path, config):
+    """T-249: the endpoint is real — a persisted result is served with its
+    correlation fields + the full plaintext envelope."""
+    idx = _result_index(tmp_path)
+    idx.set_result(
+        "res-1", remote_task_id="st-9", remote="fed-b",
+        capability="image.gen@fed-b", envelope=_RESULT_ENVELOPE,
+    )
+    app = create_listener_app(
+        config, inbox_dir=tmp_path / "inbox", result_store=idx,
+    )
+    c = TestClient(app)
+    r = c.get("/fed/v1/results/res-1", headers=auth_headers())
+    assert r.status_code == 200
+    body = r.json()
+    assert body["message_id"] == "res-1"
+    assert body["remote_task_id"] == "st-9"
+    assert body["capability"] == "image.gen@fed-b"
+    assert body["result"]["payload"] == {"answer": "late"}
+
+
+def test_results_lookup_falls_back_to_remote_task_id(tmp_path, config):
+    """The originator polls with ITS stage id (it never saw the executor's
+    message_id) — the store resolves the newest result for that stage."""
+    idx = _result_index(tmp_path)
+    env = dict(_RESULT_ENVELOPE, message_id="res-2", remote_task_id="st-77")
+    idx.set_result("res-2", remote_task_id="st-77", remote="fed-b",
+                   capability="image.gen@fed-b", envelope=env)
+    app = create_listener_app(
+        config, inbox_dir=tmp_path / "inbox", result_store=idx,
+    )
+    c = TestClient(app)
+    r = c.get("/fed/v1/results/st-77", headers=auth_headers())
+    assert r.status_code == 200
+    assert r.json()["message_id"] == "res-2"
+
+
+def test_results_unknown_id_returns_404(tmp_path, config):
+    idx = _result_index(tmp_path)
+    app = create_listener_app(
+        config, inbox_dir=tmp_path / "inbox", result_store=idx,
+    )
+    c = TestClient(app)
+    assert c.get("/fed/v1/results/nope", headers=auth_headers()).status_code == 404
+
+
+def test_results_without_store_still_501(tmp_path):
+    """No store wired (legacy app construction) — the endpoint says so
+    instead of failing over an empty legacy dict."""
+    app = create_listener_app(
+        _listener_config(), inbox_dir=tmp_path / "inbox",
+    )
+    c = TestClient(app)
+    r = c.get("/fed/v1/results/x", headers=auth_headers())
+    assert r.status_code == 501
+
+
+def test_results_serves_legacy_in_memory_results(tmp_path, config):
+    app = create_listener_app(config, inbox_dir=tmp_path / "inbox")
+    app.state.fed["results"]["mem-1"] = {"message_id": "mem-1", "payload": {}}
+    c = TestClient(app)
+    r = c.get("/fed/v1/results/mem-1", headers=auth_headers())
+    assert r.status_code == 200
+    assert r.json() == {"message_id": "mem-1", "payload": {}}

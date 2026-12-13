@@ -6,7 +6,7 @@ Serves the Peer-to-Peer API described in the master plan:
 |---------------------------|--------|----------------------------------------|
 | ``/fed/v1/inbox``         | POST   | validate bearer, replay-check, decrypt (T-101), write to inbox/, 202 + inline ACK |
 | ``/fed/v1/discover``      | GET    | return capability offer from node.yaml  |
-| ``/fed/v1/results/{id}``  | GET    | 501 (full result polling is the daemon's job) |
+| ``/fed/v1/results/{id}``  | GET    | serve a persisted result (T-249): 200 + correlation fields + envelope, 404 unknown, 501 without a result store |
 | ``/fed/v1/ack``           | POST   | record sender's ACK, free state (T-102) |
 
 Auth: every request carries ``Authorization: Bearer fed_t_<token>``. The
@@ -175,6 +175,7 @@ def create_listener_app(
     index: MetadataIndex | None = None,
     inbox_max_files: int | None = None,
     envelope_v2_only: bool | None = None,
+    result_store: "MetadataIndex | None" = None,
 ) -> FastAPI:
     """Build the FedNode listener FastAPI app.
 
@@ -201,6 +202,12 @@ def create_listener_app(
       (cut-over enforcement; T-111). Defaults to the node config's
       ``envelope_v2_only`` (False — the dual-read transition keeps v1
       readable, with a warning).
+    * ``result_store`` — the :class:`~federation.index.MetadataIndex` the
+      real ``GET /fed/v1/results/{id}`` (T-249) serves persisted results
+      from (the async return leg: a result landing with no open stage is
+      persisted into the node-level ``state.db`` and becomes pollable).
+      Falls back to the legacy in-memory ``results`` dict; without any
+      store the endpoint still answers 501.
     * ``size_guard`` — optional :class:`federation.crypto.SizeGuard` for
       the cheap pre-decryption DoS checks. Defaults to a fresh guard
       (NO default size ceiling — M7).
@@ -249,6 +256,9 @@ def create_listener_app(
         # T-095/T-096: populating this is the daemon's job; the listener
         # only needs to return them when present.
         "results": {},
+        # T-249: the results store of the async return leg — the endpoint
+        # serves persisted results from it (node-level state.db in prod).
+        "result_store": result_store,
     }
     app.state.fed = state
 
@@ -477,14 +487,35 @@ def create_listener_app(
         return JSONResponse(content=list(state["config"].offer))
 
     # ------------------------------------------------------------------ #
-    # GET /fed/v1/results/{message_id}  — 501 until T-102
+    # GET /fed/v1/results/{message_id}  — the async return leg (T-249)
     # ------------------------------------------------------------------ #
     @app.get("/fed/v1/results/{message_id}")
     async def get_results(message_id: str, authorization: str | None = Header(None)):
         _check_auth(authorization)
+        # T-249: a result the daemon persisted (it arrived with no open
+        # stage) is served here — by its own message_id, or, as the
+        # originator's view, by the stage id it correlates on (the
+        # store's newest match). The legacy in-memory dict stays as the
+        # daemon-populated fallback; without any store the endpoint says
+        # so instead of pretending the id is unknown.
+        store: MetadataIndex | None = state.get("result_store") or state["index"]
+        if store is not None:
+            row = store.get_result(message_id)
+            if row is not None:
+                return JSONResponse(content=row)
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": f"no result for {message_id}"},
+            )
+        legacy = state["results"].get(message_id)
+        if legacy is not None:
+            return JSONResponse(content=legacy)
         raise HTTPException(
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="results polling lands in T-102",
+            detail=(
+                "no result store wired — the async return leg "
+                "(T-249) needs the node-level state.db as the result store"
+            ),
         )
 
     # ------------------------------------------------------------------ #
@@ -530,4 +561,14 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
     # same directory (``_self`` inbox, F-01) — listener write target and
     # daemon drain target are the same path.
     inbox, _ = ensure_federation_dirs("_self")
-    return create_listener_app(config, inbox_dir=inbox)
+    # T-249: the results endpoint is real — wire the node-level state.db
+    # as the result store so a result persisted by the daemon's inbox
+    # processor (no open stage at arrival) becomes pollable.
+    from federation.index import MetadataIndex
+    from federation.paths import node_state_db_path
+
+    return create_listener_app(
+        config,
+        inbox_dir=inbox,
+        result_store=MetadataIndex(node_state_db_path()),
+    )
