@@ -13,6 +13,17 @@ Wraps the plaintext envelope schema from the master plan::
       "payload": { ... }
     }
 
+The ``handshake`` hello payload (T-113, key offer block; T-252 adds the
+sign keys — plaintext by design, the pairing gate is the trust root)::
+
+    {
+      "cluster_id": "...",         # the sender's cluster identity
+      "fingerprint": "16 hex",     # fingerprint of key_offer (X25519)
+      "key_offer": "base64",       # X25519 identity public key
+      "sign_public_key": "base64", # T-252: Ed25519 verify key of the sender
+      "sign_fingerprint": "16 hex" # T-252: SHA256(verify pk)[:8].hex
+    }
+
 into a *ciphertext envelope* that goes on the wire (the body of
 ``POST /fed/v1/inbox``)::
 

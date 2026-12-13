@@ -3060,6 +3060,10 @@ def main(argv: list[str] | None = None) -> int:
             cluster_id=fed_config.node_name,
             identity_sk=identity_sk,
             index=pairing_store,
+            # T-252: the hello offers the Ed25519 verify key alongside the
+            # identity key — the v2 mesh ascends from the handshake without
+            # a manual sign-key copy.
+            sign_seed=signing_seed,
         )
         # T-114: the exchange shares the pairing's node-level state.db —
         # the dedupe state and the remote capability catalog are durable.

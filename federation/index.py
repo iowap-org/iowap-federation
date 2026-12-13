@@ -123,6 +123,8 @@ CREATE TABLE IF NOT EXISTS pairings (
     key_offer     TEXT,
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
+    sign_public_key   TEXT NOT NULL DEFAULT '',
+    sign_fingerprint  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (transport, cluster_id, direction)
 );
 CREATE INDEX IF NOT EXISTS idx_pairings_cluster ON pairings(cluster_id);
@@ -329,6 +331,16 @@ class MetadataIndex:
                     "ALTER TABLE pairings "
                     "ADD COLUMN direction TEXT NOT NULL DEFAULT 'inbound'"
                 )
+            # T-252 migration: pairings tables created before the sign-key
+            # offer (T-113-Nachtrag) have no sign columns — pre-existing
+            # rows mount unpinned (no sign key: the resolution falls back
+            # to the configured ``sign_public_key`` with a warning).
+            for sign_col in ("sign_public_key", "sign_fingerprint"):
+                if p_cols and sign_col not in p_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE pairings "
+                        f"ADD COLUMN {sign_col} TEXT NOT NULL DEFAULT ''"
+                    )
         # PRAGMAs for durability on cheap single-writer workloads.
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -922,6 +934,12 @@ class MetadataIndex:
             "state": row["state"],
             "route": row["route"] or "",
             "key_offer": row["key_offer"] or "",
+            # T-252: the offered Ed25519 sign key + its claimed fingerprint
+            # (pre-T-252 rows read empty = unpinned, config fallback).
+            "sign_public_key": row["sign_public_key"]
+            if "sign_public_key" in row.keys() else "",
+            "sign_fingerprint": row["sign_fingerprint"]
+            if "sign_fingerprint" in row.keys() else "",
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -935,6 +953,8 @@ class MetadataIndex:
         state: str,
         route: str = "",
         key_offer: str = "",
+        sign_public_key: str = "",
+        sign_fingerprint: str = "",
         created_at: str | None = None,
         direction: str = "inbound",
     ) -> bool:
@@ -943,7 +963,9 @@ class MetadataIndex:
         Key: ``(transport, cluster_id, direction)`` — the inbound hello (a
         remote pairing with us) and the outbound offer (our own hello) are
         different gate units on the same channel. ``created_at`` defaults to
-        now; on replace the original ``created_at`` is kept.
+        now; on replace the original ``created_at`` is kept. The sign fields
+        (T-252) carry the hello's offered Ed25519 verify key + stamped
+        fingerprint (empty for a pre-W10 remote = unpinned).
         """
         ts = created_at or _utcnow_iso()
         with self._lock:
@@ -957,10 +979,12 @@ class MetadataIndex:
             cur = self._conn.execute(
                 "INSERT OR REPLACE INTO pairings "
                 "(transport, cluster_id, direction, fingerprint, state, "
-                " route, key_offer, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " route, key_offer, sign_public_key, sign_fingerprint, "
+                " created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (transport, cluster_id, direction, fingerprint, state,
-                 route, key_offer, ts, _utcnow_iso()),
+                 route, key_offer, sign_public_key, sign_fingerprint,
+                 ts, _utcnow_iso()),
             )
             return cur.rowcount > 0
 

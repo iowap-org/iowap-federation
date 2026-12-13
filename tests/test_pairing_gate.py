@@ -37,7 +37,11 @@ from federation.envelope import seal as envelope_seal
 from federation.federation_node import FederationDaemon
 from federation.index import MetadataIndex
 from federation.listener import create_listener_app
-from federation.pairing import ATTACHED, PairingManager
+from federation.pairing import (
+    ATTACHED,
+    PairingManager,
+    make_recipient_crypto_factory,
+)
 from federation.registry import TransportRegistry
 from tests.test_federation_node import FakeTransport, register
 
@@ -562,3 +566,159 @@ def test_two_nodes_handshake_through_the_pairing_gate_and_exchange_encrypted(
     assert cap == "image.gen"
     assert payload["prompt"] == "draw a cat"
     assert payload["remote_task_id"] == "st-1"
+
+
+# --------------------------------------------------------------------- #
+# T-252 (T-113-Nachtrag): the mixed-mesh upgrade — v1-config pairs ride
+# the gate and then ascend to v2 purely from the handshake (no manual
+# config key copy anywhere)
+# --------------------------------------------------------------------- #
+
+
+def test_mixed_mesh_upgrade_v1_config_gate_then_v2_only(
+    isolated_fs, caplog
+) -> None:
+    """Abnahme 4 (T-252): a Mixed-Mesh pair — the recipient configured the
+    v1 way (manual ``age_recipient``, NO ``sign_public_key`` anywhere) —
+    handshakes through the gate and then resolves the v2 sealed channel
+    purely from the pinned handshake keys. The hello carries both keys, the
+    attach stays idempotent for both, and the config sign key stays empty."""
+    import logging
+
+    from federation.crypto import V2Crypto, generate_signing_keypair
+
+    # --- the node doubles: identity pair + sign pair per node --------- #
+    class _SignedNode(_Node):
+        def __init__(self, tmp, name, remote, remote_route, listener_token):
+            super().__init__(tmp, name, remote, remote_route, listener_token)
+            _pk, seed = generate_signing_keypair()
+            self.sign_seed = seed
+            self.sign_pk = bytes(_pk)
+            # upgrade the node's gate: the W10 hello offers sign keys
+            self.pairing = PairingManager(
+                cluster_id=name,
+                identity_sk=self.sk,
+                index=self.index,
+                sign_seed=seed,
+            )
+            # rebuild the daemon around the upgraded gate
+            self.daemon = FederationDaemon(
+                self.client,
+                {"heartbeat_interval": 30},
+                fed_config=self.config,
+                forward_caps=[],
+                base_dir=tmp / name,
+                pairing=self.pairing,
+            )
+
+    a = _SignedNode(isolated_fs, "fed-a", "fed-b",
+                    "http~https://fed-b:8791", "tok-b")
+    b = _SignedNode(isolated_fs, "fed-b", "fed-a",
+                    "http~https://fed-a:8791", "tok-a")
+
+    def deliver(envelope: dict, to: _Node, name: str) -> str:
+        path = write_inbox_file(isolated_fs / to.name, name, envelope)
+        return to.daemon._process_inbox_file(None, path)
+
+    # --- Abnahme 1: the hello carries BOTH keys + fingerprints -------- #
+    hello_a = a.pairing.hello_envelope("http~https://fed-b:8791")
+    assert decode_public_key(hello_a["payload"]["sign_public_key"]) == a.sign_pk
+    assert hello_a["payload"]["sign_fingerprint"] == (
+        public_key_fingerprint(a.sign_pk)
+    )
+    assert decode_public_key(hello_a["payload"]["key_offer"]) == a.public
+    # the mirror of the peer still carries no key material
+    assert deliver(hello_a, b, "hello-a") == "pending"
+    assert b.pairing.mirror_requests()
+    assert "sign_public_key" not in json.dumps(b.pairing.mirror_requests())
+
+    hello_b = b.pairing.hello_envelope("http~https://fed-a:8791")
+    assert deliver(hello_b, a, "hello-b") == "pending"
+
+    # the v1-config state before approval: A's recipient is configured the
+    # v1 way (manual static key = the mixed mesh, no sign key anywhere)
+    a_recipient = Recipient(
+        id="fed-b",
+        age_recipient=encode_public_key(b.public),  # the v1 manual key copy
+        routes=("http~https://fed-b:8791",),
+    )
+    assert a_recipient.sign_public_key == ""
+
+    # --- the gate: both dashboards approve --------------------------- #
+    b.approve_all()
+    a.approve_all()
+
+    # both pins landed fingerprint-checked — static AND sign
+    assert a.pairing.pinned_key("fed-b") == b.public
+    assert a.pairing.pinned_sign_key("fed-b") == b.sign_pk
+    assert b.pairing.pinned_key("fed-a") == a.public
+    assert b.pairing.pinned_sign_key("fed-a") == a.sign_pk
+
+    # --- the upgrade: v2 is resolved WITHOUT any configured sign key -- #
+    factory = make_recipient_crypto_factory(
+        local_sk=a.sk, pairing=a.pairing, sign_seed=a.sign_seed
+    )
+    with caplog.at_level(logging.WARNING):
+        a_crypto = factory(a_recipient)
+    assert isinstance(a_crypto, V2Crypto)
+    assert a_recipient.sign_public_key == ""  # the config was NEVER copied
+    assert a_crypto.remote_sign_pk == b.sign_pk  # the handshake drove it
+    assert a_crypto.remote_static_pk == b.public  # ...and the static half
+    assert not any("PAIRING_SIGN_UNPINNED" in rec.message
+                   for rec in caplog.records)
+
+    # the mirrored handle on B opens the v2 sealed body B-style
+    b_crypto = V2Crypto(
+        static_sk=b.sk,
+        sign_seed=b.sign_seed,
+        remote_static_pk=a.public,
+        remote_sign_pk=a.sign_pk,
+    )
+    from federation.envelope import seal as envelope_seal
+
+    task_env = {
+        "message_id": "v2-only-1",
+        "type": "task",
+        "direction": "forward",
+        "capability": "image.gen",
+        "remote_task_id": "st-v2-1",
+        "payload": {"prompt": "upgrade me"},
+    }
+    listener = TestClient(create_listener_app(
+        b.config,
+        inbox_dir=isolated_fs / "fed-b" / "federation" / "_self" / "inbox",
+        crypto=b_crypto,
+        envelope_v2_only=True,  # the cut-over state: v1 rejected outright
+    ))
+    sealed = envelope_seal(a_crypto, task_env)
+    r = listener.post("/fed/v1/inbox", json=sealed,
+                      headers={"Authorization": "Bearer tok-a"})
+    assert r.status_code == 202
+
+    # --- the attach stays idempotent for BOTH keys (Abnahme 3) ------- #
+    hello_a_matrix = a.pairing.hello_envelope("matrix~@fed-a")
+    hello_a_matrix["message_id"] = "m-sig-1"
+    assert deliver(hello_a_matrix, b, "hello-a-matrix") == "pending"
+    b.approve_all()
+    rows = b.pairing.pairings_for("fed-a")
+    assert {row["state"] for row in rows} == {ATTACHED}
+    assert b.pairing.pinned_key("fed-a") == a.public
+    assert b.pairing.pinned_sign_key("fed-a") == a.sign_pk
+
+    # the upgrade is durable in B's drain too: the submitted task exists
+    b_daemon = FederationDaemon(
+        b.client,
+        {"heartbeat_interval": 30},
+        fed_config=b.config,
+        forward_caps=[],
+        base_dir=isolated_fs / "fed-b",
+        pairing=b.pairing,
+    )
+    inbox_dir = isolated_fs / "fed-b" / "federation" / "_self" / "inbox"
+    for f in sorted(inbox_dir.rglob("*.json")):
+        if not f.is_file() or f.name.startswith("."):
+            continue
+        b_daemon._process_inbox_file("_self", f)
+    assert len(b.client.submit_calls) == 1
+    _cap, payload, _n, _p, _o = b.client.submit_calls[0]
+    assert payload["prompt"] == "upgrade me"
