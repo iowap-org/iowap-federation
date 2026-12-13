@@ -768,6 +768,57 @@ def make_recipient_crypto_factory(
     return factory
 
 
+def make_listener_crypto_handles(
+    pairing: "PairingManager | None",
+    *,
+    local_sk: bytes,
+    sign_seed: bytes | None,
+) -> dict[str, "V2Crypto"]:
+    """Build the listener-side (receiver) decrypt handles per sender.
+
+    Copilot review 2026-12-13 (F8 relocation, "production listener does not
+    boot"): the daemon entry point must hand the listener app receiver
+    handles built from its own identity + the pinned keys of every attached
+    inbound pairing — the generic ``create_listener_app`` factory has no
+    access to those and previously refused to build at all. The v2 wire
+    carries ``sender_fp`` in the clear, so one handle per signing
+    fingerprint is the lookup shape.
+
+    Returns ``{sender_fingerprint: V2Crypto}`` (empty when no attached
+    pairing exists).
+    """
+    from federation.crypto import V2Crypto
+
+    handles: dict[str, V2Crypto] = {}
+    if pairing is None:
+        return handles
+    try:
+        rows = pairing.index.pairings_by_state("attached")
+    except Exception:  # noqa: BLE001 — a broken store must not kill the boot
+        return handles
+    for row in rows:
+        fp = str(row.get("fingerprint") or "")
+        cid = str(row.get("cluster_id") or "")
+        if not fp or not cid:
+            continue
+        static_pk = pairing.pinned_key(cid)
+        sign_pk = pairing.pinned_sign_key(cid)
+        if static_pk is None or sign_pk is None:
+            continue
+        if sign_seed is None:
+            continue
+        try:
+            handles[fp] = V2Crypto(
+                static_sk=local_sk,
+                sign_seed=sign_seed,
+                remote_static_pk=static_pk,
+                remote_sign_pk=sign_pk,
+            )
+        except Exception:  # noqa: BLE001 — a bad pair must not kill the boot
+            continue
+    return handles
+
+
 def _decode_recipient_static_pk(recipient: Recipient) -> bytes | None:
     """The remote's static X25519 key (``age_recipient``), if readable."""
     pk_b64 = getattr(recipient, "age_recipient", None) or ""

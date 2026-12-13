@@ -926,6 +926,8 @@ def test_f9_connect_warns_on_plain_http_with_token(caplog):
     from federation.transports.http_transport import HttpTransport
 
     t = HttpTransport({})
+    # B2: the F9 warning path means the plaintext opt-in is on.
+    t.allow_http = True
     # connect() probes the discover endpoint — answer it without a socket.
     t._mock_transport = httpx.MockTransport(
         lambda request: httpx.Response(200, json=[])
@@ -941,6 +943,8 @@ def test_f9_routed_mode_warns_on_plain_http_target(caplog):
     from federation.transports.http_transport import HttpTransport
 
     t = HttpTransport({})
+    # B2: the warning path is the explicit opt-in.
+    t.allow_http = True
     t.route_config = {"http~http://r": ("http://remote:8791", "tok-r")}
     with caplog.at_level(logging.WARNING, logger="federation.http"):
         client = t._client_for_route("http~http://r")
@@ -990,3 +994,198 @@ def test_f10_wrong_token_is_still_401(client):
     assert r.status_code == 401
 
 
+# ------------------------------------------------------------------ #
+# Copilot review 2026-12-13: B1 (correlation bind), B2 (http enforce),
+# B3 (F8 relocation: the daemon entry builds the receiver handles)
+# ------------------------------------------------------------------ #
+
+def _b3_yaml(r_static_b64: str, r_sign_b64: str) -> str:
+    return (
+        "node_name: fed-b\n"
+        "federation:\n"
+        "  listener_token: tok-a\n"
+        "  recipients:\n"
+        "    - id: fed-a\n"
+        f"      peer_public_key: \"{r_static_b64}\"\n"
+        f"      sign_public_key: \"{r_sign_b64}\"\n"
+        "      routes:\n"
+        "        - http~https://fed-a:8791\n"
+    )
+
+
+def _b3_keypairs() -> "dict[str, dict[str, Any]]":
+    from typing import Any  # noqa: F401 — annotation only
+
+    from nacl.public import PrivateKey as _X25519
+    from nacl.signing import SigningKey as _Ed
+    from federation.crypto import encode_public_key, public_key_fingerprint
+
+    def one(box_key: object, sign_key: object) -> dict[str, object]:
+        return {
+            "static_sk": bytes(box_key),  # private half
+            "static_pk": bytes(box_key.public_key),
+            "seed": bytes(sign_key),  # 32-byte seed
+            "sign_pk": bytes(sign_key.verify_key),
+            "static_pk_b64": encode_public_key(bytes(box_key.public_key)),
+            "sign_pk_b64": encode_public_key(bytes(sign_key.verify_key)),
+            "sign_fp": public_key_fingerprint(bytes(sign_key.verify_key)),
+        }
+
+    return {
+        "rx": one(_X25519.generate(), _Ed.generate()),
+        "tx": one(_X25519.generate(), _Ed.generate()),
+    }
+
+
+def test_b3_daemon_entry_refuses_without_attached_pairing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copilot B3: peering config + no attached pairing + no opt-in => the
+    daemon entry point refuses to boot (previously it refused ALWAYS,
+    including healthy mesh boots — the fix keeps the guard, correct site)."""
+    from federation import paths as fed_paths
+    from federation.crypto import encode_public_key
+    from federation.listener import create_app_from_config_file
+
+    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
+    keys = _b3_keypairs()
+    cfg_path = tmp_path / "node.yaml"
+    cfg_path.write_text(
+        _b3_yaml(keys["tx"]["static_pk_b64"], keys["tx"]["sign_pk_b64"])
+    )
+    with pytest.raises(RuntimeError, match="F8 fail-closed"):
+        create_app_from_config_file(str(cfg_path))
+
+
+def test_b3_daemon_entry_boots_and_decrypts_sealed_v2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Copilot B3: with an attached pairing the entry point builds the
+    receiver handles, boots, and decrypts a sealed v2 task (E2E)."""
+    import json as _json
+
+    from federation import envelope as envelope_mod
+    from federation import paths as fed_paths
+    from federation.crypto import V2Crypto
+    from federation.index import MetadataIndex
+    from federation.listener import create_app_from_config_file
+    from federation.paths import node_state_db_path
+
+    monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
+    keys = _b3_keypairs()
+    tx = keys["tx"]
+
+    cfg_path = tmp_path / "node.yaml"
+    cfg_path.write_text(_b3_yaml(tx["static_pk_b64"], tx["sign_pk_b64"]))
+    # First boot: the entry creates the node's own identity keys (auto-gen,
+    # written back into node.yaml) and refuses — no attached pairing yet.
+    with pytest.raises(RuntimeError, match="F8 fail-closed"):
+        create_app_from_config_file(str(cfg_path))
+    import yaml as _yaml
+    from nacl.public import PrivateKey as _X25519
+    from nacl.signing import SigningKey as _Ed
+
+    from federation.crypto import decode_public_key
+
+    raw_cfg = _yaml.safe_load(cfg_path.read_text())
+    identity_sk = decode_public_key(raw_cfg["federation"]["pairing"]["identity_key"])
+    signing_seed = decode_public_key(raw_cfg["federation"]["crypto"]["signing_seed"])
+
+    index = MetadataIndex(node_state_db_path())
+    index.upsert_pairing(
+        transport="http",
+        cluster_id="fed-a",
+        fingerprint=tx["sign_fp"],
+        state="attached",
+        route="http~https://fed-a:8791",
+        key_offer=tx["static_pk_b64"],
+        sign_public_key=tx["sign_pk_b64"],
+        sign_fingerprint=tx["sign_fp"],
+        direction="inbound",
+    )
+
+    app = create_app_from_config_file(str(cfg_path))
+    client = TestClient(app)
+    # The sender seals with OUR identity pk (the entry's auto-generated key).
+    sender_crypto = V2Crypto(
+        static_sk=tx["static_sk"],  # type: ignore[arg-type]
+        sign_seed=tx["seed"],  # type: ignore[arg-type]
+        remote_static_pk=bytes(_X25519(identity_sk).public_key),
+        remote_sign_pk=bytes(_Ed(signing_seed).verify_key),
+    )
+    plain = {
+        "message_id": "msg-b3-e2e",
+        "type": "task",
+        "direction": "forward",
+        "capability": "cap-x",
+        "remote_task_id": "s1",
+        "payload": {"n": 1},
+        "_origin": {"peer": "fed-a"},
+    }
+    sealed = envelope_mod.seal(
+        sender_crypto, plain, message_id="msg-b3-e2e", route="http~https://fed-a:8791"
+    )
+    resp = client.post(
+        "/fed/v1/inbox", json=sealed, headers={"Authorization": "Bearer tok-a"}
+    )
+    assert resp.status_code == 202, resp.json()
+    # The stored file is the plaintext inner envelope — decryption worked.
+    from federation.paths import federation_root
+
+    stored = (federation_root() / "_self" / "inbox" / "msg-b3-e2e.json").read_text()
+    assert _json.loads(stored)["payload"] == {"n": 1}
+    # B1 companion: the verified fingerprint rides the stored message.
+    assert _json.loads(stored)["_sender_fp"] == tx["sign_fp"]
+
+
+def test_b2_connect_rejects_http_by_default() -> None:
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    with pytest.raises(ValueError, match="insecure transport denied"):
+        t.connect("http://fed-a:8791", "tok")
+    assert t._client is None
+
+
+def test_b2_connect_allows_http_on_explicit_opt_in() -> None:
+    import httpx as _httpx
+
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    t.allow_http = True
+
+    def handler(request: _httpx.Request) -> _httpx.Response:
+        return _httpx.Response(200, json={"ok": True})
+
+    t._mock_transport = _httpx.MockTransport(handler)
+    t.connect("http://fed-a:8791", "tok")  # must not raise
+    assert t._client is not None
+
+
+def test_b2_routed_http_target_refused_without_optin() -> None:
+    from federation.transports.http_transport import HttpTransport
+
+    t = HttpTransport({})
+    t.route_config = {"http~fed-a": ("http://fed-a:8791", "tok")}
+    assert t._client_for_route("http~fed-a") is None  # stays queued
+
+
+def test_b1_correlation_binds_claim_to_verified_fp() -> None:
+    """A v2 message's claimed peer must be bound to the verified fingerprint
+    before it completes a correlation (B1)."""
+    from types import SimpleNamespace
+
+    import federation.federation_node as fn
+    from federation.index import MetadataIndex
+
+    rows = [{"cluster_id": "fed-a", "fingerprint": "aabbccdd"}]
+    fake = SimpleNamespace(
+        index=SimpleNamespace(pairings_by_fingerprint=lambda fp, **kw: rows)
+    )
+    env = {"_origin": {"peer": "fed-a"}, "_sender_fp": "aabbccdd"}
+    assert fn.FederationDaemon._correlation_scope(fake, None, env) == "fed-a"
+    # Unbound: the claim carries no attribution.
+    fake.index = SimpleNamespace(pairings_by_fingerprint=lambda fp, **kw: rows)
+    env2 = {"_origin": {"peer": "fed-z"}, "_sender_fp": "aabbccdd"}
+    assert fn.FederationDaemon._correlation_scope(fake, None, env2) == ""

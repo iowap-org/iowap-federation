@@ -327,7 +327,7 @@ def create_listener_app(
     config: NodeConfig,
     *,
     inbox_dir: Path | None = None,
-    crypto: Crypto | V2Crypto | None = None,
+    crypto: Crypto | V2Crypto | dict[str, Any] | None = None,
     size_guard: SizeGuard | None = None,
     replay_guard: ReplayGuard | PersistentReplayGuard | None = None,
     receiver_ack: ReceiverAck | None = None,
@@ -599,6 +599,13 @@ def create_listener_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="envelope must be a JSON object",
             )
+        if isinstance(crypto_box, dict):
+            # Copilot review 2026-12-13: the v2 wire carries ``sender_fp``
+            # in the clear precisely so the receiver can pick the matching
+            # handle (one per attached pairing).
+            fp = str(raw.get("sender_fp") or "")
+            crypto_box = crypto_box.get(fp)
+        # (the v2/v1/plain branches below run on the parsed ``raw``)
         if _is_v2_envelope(raw):
             if not isinstance(crypto_box, V2Crypto):
                 raise HTTPException(
@@ -757,6 +764,11 @@ def create_listener_app(
         verified_sender_fp = (
             str(header.get("sender_fp")) if header and header.get("sender_fp") else None
         )
+        if verified_sender_fp:
+            # Copilot review 2026-12-13 (B1): the drain-side correlation
+            # binds attribution on this provenance — the file carries the
+            # VERIFIED fingerprint next to the sender's own claim.
+            envelope["_sender_fp"] = verified_sender_fp
         verdict = _task_pin_verdict(
             state["index"], envelope, verified_sender_fp=verified_sender_fp
         )
@@ -1037,7 +1049,17 @@ def create_listener_app(
 
 
 def create_app_from_config_file(path: str | None = None) -> FastAPI:
-    """Build the listener app from ``node.yaml`` (daemon entry point)."""
+    """Build the listener app from ``node.yaml`` (daemon entry point).
+
+    Copilot review 2026-12-13 (F8 relocation): the receiver crypto handles
+    are built HERE — one per attached inbound pairing, keyed by the sender
+    fingerprint (the v2 wire carries ``sender_fp`` in the clear, so the
+    lookup works). A peering config with no attached pairing and no
+    ``federation.allow_plaintext_legacy`` still refuses to boot (fail-closed,
+    F8) — but the check must live at the daemon entry point, not in the
+    generic ``create_listener_app`` factory, which has no access to the
+    node's identity keys (that refusal broke every production boot).
+    """
     config = load_node_config(path)
     # Ensure the default inbox directory exists. The daemon drains this
     # same directory (``_self`` inbox, F-01) — listener write target and
@@ -1047,13 +1069,49 @@ def create_app_from_config_file(path: str | None = None) -> FastAPI:
     # as the result store so a result persisted by the daemon's inbox
     # processor (no open stage at arrival) becomes pollable.
     from federation.index import MetadataIndex
+    from federation.pairing import (
+        PairingManager,
+        load_or_create_identity_key,
+        load_or_create_signing_seed,
+        make_listener_crypto_handles,
+    )
     from federation.paths import node_state_db_path
+
+    index = MetadataIndex(node_state_db_path())
+    identity_sk: bytes | None = None
+    signing_seed: bytes | None = None
+    pairing: PairingManager | None = None
+    try:
+        identity_sk = load_or_create_identity_key(path)
+        signing_seed = load_or_create_signing_seed(path)
+        pairing = PairingManager(
+            cluster_id=config.node_name,
+            identity_sk=identity_sk,
+            index=index,
+            sign_seed=signing_seed,
+            sign_required=config.pairing_sign_required,
+        )
+    except Exception as exc:  # pragma: no cover - broken key store
+        raise RuntimeError(f"federation listener boot failed: {exc}") from exc
+
+    handles = make_listener_crypto_handles(
+        pairing, local_sk=identity_sk, sign_seed=signing_seed
+    )
+    if config.recipients and not handles and not config.allow_plaintext_legacy:
+        raise RuntimeError(
+            "F8 fail-closed: peering is configured but the node has no "
+            "attached pairing yet — the listener would silently refuse "
+            "every sealed envelope. Attach the pairing pair(s) first "
+            "(handshake) or set federation.allow_plaintext_legacy: true "
+            "to explicitly run pre-T-101."
+        )
 
     return create_listener_app(
         config,
         inbox_dir=inbox,
-        result_store=MetadataIndex(node_state_db_path()),
+        result_store=index,
         # F2: the durable replay guard lives in the same node-level
         # state.db — dedupe survives a listener restart.
         db_path=node_state_db_path(),
+        crypto=handles or None,
     )

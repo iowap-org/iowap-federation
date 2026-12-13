@@ -85,6 +85,10 @@ class HttpTransport(Transport):
         # sealed at the Outbox write point (M2) and moved opaquely here.
         self.route_config: dict[str, tuple[str, str]] | None = None
         self._routed_clients: dict[str, httpx.Client] = {}
+        # Copilot review 2026-12-13 (B2): plaintext http:// is denied by
+        # default; the daemon wires this from
+        # ``federation.allow_http_transports`` (explicit opt-in).
+        self.allow_http: bool = False
         # Optional explicit archive directory for outbox files after
         # acceptance (wired by the daemon: ``<root>/archive/<transport>``).
         # Default (None) keeps the legacy ``outbox_dir.parent / "archive"``.
@@ -114,10 +118,23 @@ class HttpTransport(Transport):
             raise ValueError("connect: url must be non-empty")
         if not token:
             raise ValueError("connect: token must be non-empty")
-        # F9 (security review 2026-12-13): a bearer token over plain http
-        # rides the wire unencrypted. This is config, not a runtime
-        # downgrade — keep it working, but say it out loud.
+        # B2 (Copilot review 2026-12-13): a bearer token over plain http
+        # rides the wire unencrypted. Denied by default — the explicit
+        # opt-in (``federation.allow_http_transports``) warms the LAN-intent
+        # case with a loud warning only.
         if url.lower().startswith("http://"):
+            if not self.allow_http:
+                log.error(
+                    "FED_HTTP_DENIED: %s targets unencrypted http:// — "
+                    "bearer tokens and federation payloads would ride in "
+                    "the clear. Set federation.allow_http_transports: true "
+                    "in node.yaml to opt in explicitly.",
+                    url,
+                )
+                raise ValueError(
+                    f"insecure transport denied: {url} uses http:// "
+                    "(opt in via federation.allow_http_transports)"
+                )
             log.warning(
                 "FED_HTTP_PLAINTEXT: bearer token over unencrypted http "
                 "(target=%s) — move the pairing to https:// or an "
@@ -174,6 +191,18 @@ class HttpTransport(Transport):
                 return None
             if route not in self._routed_clients:
                 target, token = self.route_config[route]
+                # B2 (Copilot review 2026-12-13): plaintext http:// routes
+                # are denied by default (the opt-in keeps the LAN-intent
+                # case with a warning).
+                if target.lower().startswith("http://") and not self.allow_http:
+                    log.error(
+                        "FED_HTTP_DENIED: route %s targets unencrypted "
+                        "http:// (bearer token in the clear) — set "
+                        "federation.allow_http_transports: true to opt in "
+                        "explicitly. The route stays queued.",
+                        route,
+                    )
+                    return None
                 # F9: same loud warning for the routed mode's per-token
                 # clients (config chooses plaintext on purpose — warn).
                 if token and target.lower().startswith("http://"):

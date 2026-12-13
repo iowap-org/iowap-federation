@@ -173,6 +173,11 @@ class NodeConfig:
     # hatch — build the listener even when peers are configured but no
     # crypto handles are (explicit plaintext-only opt-out, default off).
     allow_plaintext_legacy: bool = False
+    # Copilot review 2026-12-13 (B2): plaintext http:// transports are
+    # denied by default (the bearer token + federation payloads would ride
+    # in the clear); an explicit opt-in (``federation.allow_http_transports:
+    # true``) keeps the LAN-intent case working with a loud warning.
+    allow_http_transports: bool = False
     # T-116/T-121: the fair-use gate (enforcement + queue bounds).
     fairuse: FairUseConfig = field(default_factory=FairUseConfig)
 
@@ -315,6 +320,9 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
     # config without crypto handles refuses to build the listener).
     allow_plaintext_legacy = bool(fed_section.get("allow_plaintext_legacy")
                                   or False)
+    # Copilot review 2026-12-13 (B2): plaintext http:// opt-in (default off).
+    allow_http_transports = bool(fed_section.get("allow_http_transports")
+                                 or False)
 
     return NodeConfig(
         node_name=raw.get("node_name", "federation"),
@@ -337,6 +345,8 @@ def load_node_config_from_dict(raw: dict[str, Any]) -> NodeConfig:
         # F8: the fail-closed crypto escape hatch (``federation.
         # allow_plaintext_legacy`` in node.yaml).
         allow_plaintext_legacy=allow_plaintext_legacy,
+        # Copilot review 2026-12-13 (B2): plaintext http:// opt-in.
+        allow_http_transports=allow_http_transports,
         fairuse=fairuse,
     )
 

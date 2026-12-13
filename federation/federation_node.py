@@ -555,7 +555,33 @@ class FederationDaemon:
         from the envelope (F-02).
         """
         if not drain_scope or drain_scope == _SELF_REMOTE:
-            return str((envelope.get("_origin") or {}).get("peer") or "")
+            peer_claim = str((envelope.get("_origin") or {}).get("peer") or "")
+            # Copilot review 2026-12-13 (B1): for v2 envelopes the wire's
+            # ``sender_fp`` (plaintext header) must be BOUND to the claimed
+            # peer in the pairing store — a claim without a matching pinned
+            # fingerprint carries no attribution (the reply correlation
+            # stays open). Legacy plaintext keep the documented claim
+            # limit (F-02: the task_id always comes from the correlation
+            # map, never the envelope, so a forged claim can only complete
+            # a genuinely forwarded stage).
+            sender_fp = str(
+                envelope.get("_sender_fp") or envelope.get("sender_fp") or ""
+            )
+            if sender_fp and self.index is not None:
+                try:
+                    rows = self.index.pairings_by_fingerprint(sender_fp)
+                except Exception:  # noqa: BLE001 — store failure degrades to empty
+                    rows = []
+                bound = {str(r.get("cluster_id") or "") for r in rows}
+                if peer_claim not in bound:
+                    log.warning(
+                        "CORRELATION_UNBOUND_CLAIM peer=%s fp=%s — claimed "
+                        "peer is not bound to the verified fingerprint; no "
+                        "attribution",
+                        peer_claim or "<empty>", sender_fp,
+                    )
+                    return ""
+            return peer_claim
         return drain_scope
 
     # ------------------------------------------------------------------ #
@@ -1811,6 +1837,8 @@ class FederationDaemon:
             ("registry", self.lifecycle),
             ("retry_policy", self.retry_policy),
             ("index", self.index),  # T-103: transport mirrors state in the index
+            # B2: plaintext http:// only when the node.yaml opts in.
+            ("allow_http", bool(self.fed_config.allow_http_transports)),
         ):
             if hasattr(t, attr):
                 setattr(t, attr, value)
