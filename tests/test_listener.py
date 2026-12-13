@@ -427,7 +427,7 @@ def test_inbox_post_rotates_over_cap(tmp_path):
         headers=auth_headers(),
     )
     assert r.status_code == 429
-    assert [p.name for p in inbox.glob("*.json")] == [
+    assert sorted(p.name for p in inbox.glob("*.json")) == [
         "backlog-0.json", "backlog-1.json",
     ]
     # aged backlog → the oldest is shed to make room, the new file lands
