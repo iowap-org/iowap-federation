@@ -8,6 +8,14 @@ version = "0.1.0"
 description = "IOWAP Federation Node — bridge capabilities between relays"
 license = "MIT"
 requires-python = ">=3.11"
+# Floors track the CI venv reality (pip freeze, 2026-12-13); CI bootstrap in
+# .github/workflows/pr-tests.yml.
+dependencies = [
+    "fastapi>=0.140",
+    "httpx>=0.28",
+    "PyNaCl>=1.6",
+    "PyYAML>=6.0",
+]
 
 [project.scripts]
 federation-daemon = "federation.federation_node:main"
@@ -15,14 +23,6 @@ fed-cli = "federation.cli:main"
 
 [tool.setuptools]
 packages = ["federation", "federation.transports"]
-
-
-[project.dependencies]
-# Runde nach Import-Scan 2026-12-13 (CI-Bootstrap s. .github/workflows/pr-tests.yml)
-fastapi = ">=0.140"
-httpx = ">=0.28"
-PyNaCl = ">=1.6"
-PyYAML = ">=6.0"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "ruff==0.17.7"]

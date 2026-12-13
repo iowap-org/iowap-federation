@@ -101,3 +101,22 @@ requests stay pending until a `pairing_decisions` response arrives).
 imported instances are distinct names from local caps of the same suffix,
 pinned against their `schema_hash` at import, and reported as claimable
 only while the pinned form holds.
+
+
+## Security posture (2026-12-13)
+
+All findings of the external review (GitHub issue [#4](https://github.com/iowap-org/iowap-federation/issues/4)) are fixed with reproduction-first tests (`tests/test_listener_security.py`, 47 tests); three-gate verified, full stack 624 passing.
+
+| Topic | Behavior |
+|---|---|
+| message IDs | charset-restricted (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`) + `resolve()` containment on every endpoint |
+| Replay | freshness window (48 h default, `max_message_age_seconds`) + durable `replay_seen` table (30 d TTL) in the node-level state.db |
+| Peer authorization | token→peer binding, results/ack scoped per peer; the envelope's claimed peer is cross-checked against the **verified** sender fingerprint (`PAIRING_IDENTITY_MISMATCH`) |
+| In-box capacity | rotation only sheds files older than the grace window (600 s); otherwise `429 Retry-After` |
+| Request size | hard body cap (64 MiB default) with Content-Length precheck |
+| Write failures | replay slot released + `503` — retry stays possible |
+| Pairing | in v2-only meshes a hello without a verifiable sign offer does not attach (`PAIRING_SIGN_REQUIRED`); migration fallback opt-in |
+| Startup | fail-closed without crypto handles when peering is configured (escape hatch: `allow_plaintext_legacy`) |
+| Transport | plaintext `http://` warns loudly; token comparison constant-time |
+
+Operational remainders (tracked, non-blocking): per-IP rate limiting, key management S1/S2.
