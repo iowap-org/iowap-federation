@@ -1044,7 +1044,6 @@ def test_b3_daemon_entry_refuses_without_attached_pairing(
     daemon entry point refuses to boot (previously it refused ALWAYS,
     including healthy mesh boots — the fix keeps the guard, correct site)."""
     from federation import paths as fed_paths
-    from federation.crypto import encode_public_key
     from federation.listener import create_app_from_config_file
 
     monkeypatch.setattr(fed_paths, "BASE_DIR", tmp_path)
@@ -1177,7 +1176,6 @@ def test_b1_correlation_binds_claim_to_verified_fp() -> None:
     from types import SimpleNamespace
 
     import federation.federation_node as fn
-    from federation.index import MetadataIndex
 
     rows = [{"cluster_id": "fed-a", "fingerprint": "aabbccdd"}]
     fake = SimpleNamespace(
