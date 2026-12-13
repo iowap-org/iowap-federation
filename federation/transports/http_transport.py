@@ -471,6 +471,36 @@ class HttpTransport(Transport):
     # ------------------------------------------------------------------ #
     # sync_inbox (minimal — full poll loop is T-096)
     # ------------------------------------------------------------------ #
+    def _poll_one(self, client: httpx.Client, mid: str, inbox_dir: Path) -> str | None:
+        """Poll one pending id via ``client`` and store a 200 body.
+
+        Shared by the legacy and routed sync_inbox legs (A3): identical
+        endpoint/format semantics — ``GET /fed/v1/results/{id}``, 404 →
+        not ready (None), other non-200 → logged skip, non-JSON → logged
+        skip, else the atomic inbox write. Returns the written id.
+        """
+        try:
+            resp = client.get(f"{RESULTS_PATH}/{mid}")
+        except httpx.HTTPError as e:
+            log.warning("GET /fed/v1/results/%s failed: %s", mid, e)
+            raise
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            log.warning(
+                "result poll for %s returned %s", mid, resp.status_code
+            )
+            return None
+        try:
+            body = resp.json()
+        except json.JSONDecodeError as e:
+            log.warning("result body for %s not JSON: %s", mid, e)
+            return None
+        # Use the message_id from the body if present, else the polled id.
+        written_id = body.get("message_id", mid)
+        _atomic_write_json(inbox_dir / f"{written_id}.json", body)
+        return written_id
+
     def sync_inbox(self, inbox_dir: Path) -> list[str]:
         """Poll pending remote task results and write any as inbox files.
 
@@ -478,33 +508,43 @@ class HttpTransport(Transport):
         ``/fed/v1/results/{id}``, and on 200 write the body as an inbox
         file atomically. 404 → skip (not ready yet). Returns the ids newly
         written.
+
+        Copilot review 2026-12-13, round 2 (A3): routed mode
+        (``route_config`` wired) pulls through EACH configured route's own
+        client (endpoint/format logic identical, the client is per route) —
+        it no longer calls the legacy-only ``_require_client()`` which made
+        every routed sync cycle raise. A route whose client is refused
+        (e.g. the B2 plaintext-http:// denial) is skipped with a warning,
+        like the routed ``sync_outbox``. Legacy mode (``connect()``) is
+        unchanged.
         """
-        client = self._require_client()
         inbox_dir = Path(inbox_dir)
         inbox_dir.mkdir(parents=True, exist_ok=True)
         new_ids: list[str] = []
+        if self.route_config is not None:
+            clients = {
+                route: self._client_for_route(route)
+                for route in sorted(self.route_config)
+            }
+            for route in sorted(self.route_config):
+                client = clients[route]
+                if client is None:
+                    log.warning(
+                        "route %r has no usable client — sync_inbox skips "
+                        "it (the config may appear later)",
+                        route,
+                    )
+                    continue
+                for mid in sorted(self.pending_ids):
+                    written = self._poll_one(client, mid, inbox_dir)
+                    if written is not None and written not in new_ids:
+                        new_ids.append(written)
+            return new_ids
+        client = self._require_client()
         for mid in sorted(self.pending_ids):
-            try:
-                resp = client.get(f"{RESULTS_PATH}/{mid}")
-            except httpx.HTTPError as e:
-                log.warning("GET /fed/v1/results/%s failed: %s", mid, e)
-                raise
-            if resp.status_code == 404:
-                continue
-            if resp.status_code != 200:
-                log.warning(
-                    "result poll for %s returned %s", mid, resp.status_code
-                )
-                continue
-            try:
-                body = resp.json()
-            except json.JSONDecodeError as e:
-                log.warning("result body for %s not JSON: %s", mid, e)
-                continue
-            # Use the message_id from the body if present, else the polled id.
-            written_id = body.get("message_id", mid)
-            _atomic_write_json(inbox_dir / f"{written_id}.json", body)
-            new_ids.append(written_id)
+            written = self._poll_one(client, mid, inbox_dir)
+            if written is not None:
+                new_ids.append(written)
         return new_ids
 
     # ------------------------------------------------------------------ #
