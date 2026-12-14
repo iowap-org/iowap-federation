@@ -47,7 +47,6 @@ class Transport(ABC):
 
     def close(self) -> None:
         """Release resources. No-op by default."""
-        pass
 
 
 def create_transport(

@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from federation import paths as fed_paths
-from federation.config import NodeConfig, Peer
+from federation.config import NodeConfig, Recipient
 from federation.federation_node import FederationDaemon
 from federation.listener import create_listener_app
 
@@ -79,13 +79,21 @@ def isolated_fs(tmp_path, monkeypatch) -> Path:
 
 @pytest.fixture
 def node_b_on_a(isolated_fs: Path) -> NodeConfig:
-    """Node B's config: B's only peer is node A (B's single HTTP sender).
+    """Node B's config: B addresses node A as a recipient (single HTTP sender).
 
     The listener under test is the one node B would run; node A delivers
-    forwards and replies through it with A's bearer token.
+    forwards and replies through it with A's bearer token. T-118: the
+    listener token is ``listener_token``; the recipient carries the route.
     """
-    A = Peer(id="fed-a", endpoint="https://fed-a:8791", token="tok-a")
-    return NodeConfig(node_name="fed-b", peers=[A])
+    A = Recipient(id="fed-a", age_recipient="", routes=("http~https://fed-a:8791",))
+    # F8: the integration fixture runs the plaintext legacy listener mode
+    # (no crypto handles configured for the harness node).
+    return NodeConfig(
+        node_name="fed-b",
+        recipients=[A],
+        listener_token="tok-a",
+        allow_plaintext_legacy=True,
+    )
 
 
 @pytest.fixture
@@ -257,7 +265,22 @@ def test_listener_writes_stay_bounded_under_load(isolated_fs, node_b_on_a, liste
     assert INBOX_MAX_FILES == 1000
     for i in range(5):
         (inbox / f"cap-{i}.json").write_text(json.dumps({"message_id": f"cap-{i}"}))
-    removed = _rotate_inbox(inbox, 3)
+    # F4: only files older than the shed grace may be shed — age every
+    # backlog file here (staggered, backlog older than the cap files) so
+    # the boundary behaviour (oldest shed first) is what the assertion
+    # below checks, not the fresh-refusal branch.
+    import os
+    import time
+
+    base = time.time() - 700
+    # old-0..2 + fresh-1 shed first, cap-0/1 next; cap-2..4 (newest) survive
+    for i, name in enumerate(
+        ["old-0.json", "old-1.json", "old-2.json", "fresh-1.json"]
+    ):
+        os.utime(inbox / name, (base, base))
+    for i in range(5):
+        os.utime(inbox / f"cap-{i}.json", (base + 5 + i, base + 5 + i))
+    removed = _rotate_inbox(inbox, 3, grace_seconds=600.0, now=time.time())
     files = sorted(p.name for p in inbox.glob("*.json"))
     assert files == ["cap-2.json", "cap-3.json", "cap-4.json"]
     # old-0..2 + fresh-1 + cap-0/1 were shed — the 6 oldest files

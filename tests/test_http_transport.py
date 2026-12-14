@@ -8,13 +8,11 @@ returns canned responses that mirror the listener's contract.
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import httpx
 import pytest
 
 from federation.transports.http_transport import HttpTransport
-
 
 TOKEN = "fed_t_test_token"
 URL = "https://fed-b.example"
@@ -280,16 +278,18 @@ def test_close_releases_client():
 
 
 # --------------------------------------------------------------------- #
-# T-102: ACK-driven archival, E2EE sealing, replay rejection, retry
+# T-102: ACK-driven archival, sealed-file passthrough, replay rejection
 # --------------------------------------------------------------------- #
-def test_sync_outbox_seals_ciphertext_when_crypto_set(tmp_path):
-    """When crypto is configured, the wire body is a ciphertext envelope."""
+def test_sync_outbox_posts_the_sealed_file_body_as_is(tmp_path):
+    """Since T-111 the node seals at the Outbox write point (M2): whatever
+    dict is in the outbox file goes on the wire VERBATIM — the transport
+    (and its legacy ``crypto`` attribute no longer re-seals)."""
     from federation.crypto import Crypto, generate_keypair
-    from federation.envelope import build_plaintext_envelope
+    from federation.envelope import build_plaintext_envelope, seal
 
     a_pk, a_sk = generate_keypair()
     b_pk, b_sk = generate_keypair()
-    sender_crypto = Crypto(a_sk, b_pk)
+    sender_crypto = Crypto(a_sk, b_pk)  # A seals to B at the write point
 
     captured = {}
 
@@ -309,7 +309,6 @@ def test_sync_outbox_seals_ciphertext_when_crypto_set(tmp_path):
         return httpx.Response(404)
 
     t = make_transport(handler)
-    t.crypto = sender_crypto
     t.connect(URL, TOKEN)
     outbox = tmp_path / "outbox"
     outbox.mkdir()
@@ -317,13 +316,15 @@ def test_sync_outbox_seals_ciphertext_when_crypto_set(tmp_path):
         type="task", direction="forward", capability="cap", payload={"x": 1},
         message_id="enc-msg",
     )
-    (outbox / "enc-msg.json").write_text(json.dumps(plaintext))
+    sealed = seal(sender_crypto, plaintext)  # the node's write point
+    assert "ciphertext" in sealed and "nonce" in sealed
+    (outbox / "enc-msg.json").write_text(json.dumps(sealed))
     sent = t.sync_outbox(outbox)
     assert sent == ["enc-msg"]
-    # The wire body was the ciphertext envelope, not the plaintext.
-    assert "ciphertext" in captured["body"]
-    assert "nonce" in captured["body"]
+    # The wire body is the sealed file body, byte-for-byte the node's work.
+    assert captured["body"] == sealed
     assert captured["body"]["message_id"] == "enc-msg"
+    assert "payload" not in captured["body"]  # the payload rides inside the ciphertext
     # File archived on accepted ACK.
     assert not (outbox / "enc-msg.json").exists()
     t.close()
@@ -472,3 +473,115 @@ def test_oversized_response_is_terminal_not_retried(tmp_path):
     assert row["state"] == "REJECTED"
     assert row["retry_count"] == 0
     t.close()
+
+
+# --------------------------------------------------------------------- #
+# Routed mode (T-118): one wrapper per transport, per-route targets
+# --------------------------------------------------------------------- #
+
+
+def _routed_transport(handler) -> HttpTransport:
+    """A wrapper in routed mode: no connect(), per-route config wired."""
+    t = make_transport(handler)
+    t.route_config = {
+        "http~https://fed-b.example": (URL, TOKEN),
+        "http~https://fed-c.example": (URL, TOKEN),
+    }
+    return t
+
+
+def test_routed_mode_posts_per_route_endpoint_without_connect(tmp_path):
+    """The wrapper is the plain file-synchroniser: no connect() needed."""
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST" and request.url.path == "/fed/v1/inbox":
+            return httpx.Response(202, json={"status": "accepted", "message_id": "m-route"})
+        return httpx.Response(404)
+
+    t = _routed_transport(handler)
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    (outbox / "m-route.json").write_text(json.dumps({
+        "message_id": "m-route", "type": "task", "route": "http~https://fed-b.example",
+    }))
+    t.sync_outbox(outbox)
+    posts = [r for r in seen if r.method == "POST" and r.url.path == "/fed/v1/inbox"]
+    assert [r.url.host for r in posts] == ["fed-b.example"]
+    assert posts[0].headers.get("Authorization") == f"Bearer {TOKEN}"
+    # outbox file archived after acceptance, like connect() mode
+    assert not (outbox / "m-route.json").exists()
+
+
+def test_routed_mode_unknown_route_left_for_later(tmp_path):
+    """A file whose route has no per-route config stays queued (retryable)."""
+    def handler(request):
+        raise AssertionError("the transport must not POST anywhere")
+
+    t = _routed_transport(handler)
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    (outbox / "m-unknown.json").write_text(json.dumps({
+        "message_id": "m-unknown", "type": "task", "route": "http~https://nowhere.example",
+    }))
+    sent = t.sync_outbox(outbox)
+    assert sent == []
+    assert (outbox / "m-unknown.json").exists()
+
+
+def test_routed_mode_without_route_stays_queued(tmp_path):
+    """Routed files must carry their route — absent route → left in place."""
+    def handler(request):
+        raise AssertionError("the transport must not POST anywhere")
+
+    t = _routed_transport(handler)
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    (outbox / "m-no-route.json").write_text(json.dumps({
+        "message_id": "m-no-route", "type": "task",
+    }))
+    sent = t.sync_outbox(outbox)
+    assert sent == []
+    assert (outbox / "m-no-route.json").exists()
+
+
+def test_routed_mode_posts_the_presealed_file_per_route(tmp_path):
+    """T-111: the crypto belongs to the node write point — the routed
+    wrapper POSTs the pre-sealed file body opaquely to the route."""
+    from federation.crypto import Crypto, generate_keypair
+    from federation.envelope import build_plaintext_envelope, seal
+
+    a_pk, a_sk = generate_keypair()  # sender (node A, us)
+    b_pk, b_sk = generate_keypair()  # receiver (fed-b)
+    sender_crypto = Crypto(a_sk, b_pk)  # sealed at A's Outbox write point
+    receiver_crypto = Crypto(b_sk, a_pk)
+
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") != f"Bearer {TOKEN}":
+            return httpx.Response(401)
+        if request.method == "POST" and request.url.path == "/fed/v1/inbox":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(202, json={"status": "accepted", "message_id": "m-seal"})
+        return httpx.Response(404)
+
+    t = _routed_transport(handler)
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    plaintext = build_plaintext_envelope(
+        type="task", direction="forward", capability="cap",
+        payload={"secret": "yes"}, message_id="m-seal",
+    )
+    sealed = seal(sender_crypto, plaintext, route="http~https://fed-b.example")
+    (outbox / "m-seal.json").write_text(json.dumps(sealed))
+    sent = t.sync_outbox(outbox)
+    assert sent == ["m-seal"]
+    # the wire body was the sealed file, verbatim; the receiver opens it
+    # with its own Box.
+    assert bodies[0] == sealed
+    from federation.envelope import open as envelope_open
+
+    inner, _header = envelope_open(receiver_crypto, bodies[0])
+    assert inner["payload"] == {"secret": "yes"}

@@ -6,14 +6,11 @@ A specialized IOWAP node that lets one relay use another relay's capabilities
 without the relays ever knowing each other exist. Built on the Inbox/Outbox
 message pattern with message-layer end-to-end encryption.
 
-> **Status:** V1 forward path implemented; sync return implemented; async
-> return leg open (canonical string — keep verbatim across repos; detail:
-> "Implementation status" below and in the umbrella board). Not yet wired
-> end-to-end: the **asynchronous result return leg** (results traveling as
-> their own message; `GET /fed/v1/results` is a 501 stub) and enforcement
-> of E2EE across all peers; dashboard-driven subscription management lives
-> on the server board (successor of T-098). See
-> [docs/federation.md](docs/federation.md) → "Implementation status".
+> **Status:** V1 implemented — forward path, pairing-gated handshake, envelope v2 (secretstream hybrid), sync and async result returns, grants and bilateral fair-use (canonical
+> string — keep verbatim across repos). The whole V1 set is wired
+> end-to-end on this branch; Pending: rollout decision (envelope_v2_only cut-over) and key management (rotation/compromise handling). Dashboard-driven subscription
+> management lives on the server board (T-241–T-244, implemented there).
+> See [docs/federation.md](docs/federation.md) → "Implementation status".
 
 ## What it does
 
@@ -49,7 +46,11 @@ ordinary tasks into the remote relay. Results come back the same way — a
   plaintext envelopes — status see [docs/federation.md](docs/federation.md)
 - **At-least-once delivery** — idempotent processing (dedupe on `message_id`),
   exponential backoff with full jitter
-- **Fair use** — per-capability `max_parallel` / `max_daily` enforcement
+- **Fair use + grants** — a credit budget per (cluster, capability, window)
+  in `state.db` (`max_parallel` / `max_daily` / `max_rate_per_min`, T-121);
+  grants ride as fields of the capability description (`target_cluster` +
+  the limit axes, T-116/T-120), enforced on BOTH fed nodes — over the
+  minute rate the demand queues with a Frist, the daily budget rejects
 - **SQLite metadata index** — `state.db` + hash-partitioned payload files
 - **One hop** — the node forwards directly to the target, no chain
 
@@ -61,27 +62,30 @@ python -m venv .venv && .venv/bin/pip install -e .
 .venv/bin/pip install -e ../iowap-node
 ```
 
-Configure peers in `~/.relay/node.yaml` (or manage them with the CLI):
+Configure recipients in `~/.relay/node.yaml` (or manage them with the CLI):
 
 ```bash
-fed-cli federation peer add fed-b https://fed-b:8791 fed_t_... <peer-pubkey>
-fed-cli federation peer list
+fed-cli federation recipient add fed-b <age-recipient> --route http~https://fed-b:8791 --http-token fed_t_...
+fed-cli federation recipient list
 ```
 
 ```yaml
 # ~/.relay/node.yaml (Fed A) — minimal federation section
 federation:
-  peers:
+  recipients:
     - id: "fed-b"
-      endpoint: "https://fed-b:8791"
-      token: "fed_t_..."          # B's listener token, given to A out-of-band
-      peer_public_key: "..."      # Fed B's X25519 public key (out-of-band)
-      my_public_key: "..."        # Fed A's X25519 public key (shared with B)
+      age_recipient: "..."        # Fed B's X25519 public key (pinned by the handshake, T-113)
+      routes:
+        - "http~https://fed-b:8791"  # <transport>~<recipient>: an http route target is the endpoint
+      http_token: "fed_t_..."     # bearer token A presents on this recipient's http~ routes
   listener_token: "fed_t_..."     # what peers must present to our listener
   offer:                          # capabilities we expose to peers
     - name: image.gen
       claimable: true
 ```
+
+Legacy `peers:` entries keep loading (dual-read) and are migrated into
+recipients with a warning; new configs use `recipients:`.
 
 Run the two processes:
 
@@ -106,9 +110,12 @@ federation/
 ├── lifecycle.py          # MessageState machine, ReplayGuard, RetryPolicy (T-102)
 ├── ack.py                # SenderAck / ReceiverAck ledgers (T-102)
 ├── index.py              # MetadataIndex (state.db) + archive/prune (T-103)
-├── fairuse.py            # FairUse: max_parallel / max_daily (T-099)
-├── peers.py              # PeerManager (node.yaml peers section) (T-097)
-├── cli.py                # fed-cli (peer management) (T-097)
+├── fairuse.py            # FairUse: credit budget per (cluster, cap, window) + grants + Frist queue (T-099/T-116/T-119/T-121)
+├── recipients.py         # recipients + routes in node.yaml (T-118)
+├── routing.py            # routes: `<transport>~<recipient>` (T-109)
+├── manifest.py           # transport manifest: presence = registered, max_task_bytes (T-109)
+├── registry.py           # transport registry: self-registration + dir tree (T-109)
+├── cli.py                # fed-cli (recipient management) (T-097/T-118)
 └── paths.py              # ~/.relay/federation/<remote>/{inbox,outbox,...} (T-094)
 ```
 
@@ -123,7 +130,7 @@ The full design document lives in **[docs/federation.md](docs/federation.md)**.
 
 | Phase | Scope | Tasks | Status |
 |-------|-------|-------|--------|
-| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-250 | 🚧 in progress — forward path, per-message E2EE, sync return, durable correlation done; handshake/recipient model, envelope-layer crypto, namespacing, grants, async leg open |
+| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-252 | 🚧 in progress — forward path, E2EE envelope v2 (T-111: PyNaCl secretstream hybrid, sealed at the Outbox write point, dual-read of legacy v1, plaintext fallback closed), sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped), namespacing + schema-hash pinning (T-117), grants + bilateral fair-use (T-116/T-119/T-120/T-121: budget in state.db per (cluster, capability, window), transport-change-proof, queue with Frist on drift), async return leg (T-249: results as their own message, orphan results persisted in state.db, `GET /fed/v1/results/{id}` real), tail-heartbeat mirror fields (T-251: `fed_external[]` remote-catalog mirror replace-mode + the T-243 `fed_limits`/`fed_target_cluster` declaration and the response echo applied to the enforcement with T-120 drift detection), handshake sign keys (T-252: the hello carries `sign_public_key`/`sign_fingerprint`, both keys pinned fingerprint-checked, pinned sign key beats the config — a v2-only mesh ascends from the handshake without a manual key copy) done |
 | 23 | P2P discovery | T-106 | later |
 | 24 | Channel model / gateway | T-107 | later |
 

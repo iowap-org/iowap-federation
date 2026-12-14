@@ -44,15 +44,18 @@ whole statement so we get serialised access without relying on WAL.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-from federation.lifecycle import MessageState, TERMINAL_STATES
+from federation.lifecycle import TERMINAL_STATES, MessageState
+from federation.namespace import namespaced
 
 log = logging.getLogger("federation.index")
 
@@ -103,11 +106,114 @@ CREATE TABLE IF NOT EXISTS correlations (
     PRIMARY KEY (remote, remote_task_id)
 );
 CREATE INDEX IF NOT EXISTS idx_correlations_message ON correlations(message_id);
+-- T-113 pairing gate: one row per Hello (Transport × Partner). The
+-- approve unit is the hello, so the key is (transport, cluster_id); a
+-- second channel (same cluster_id + same fingerprint on another
+-- transport) is its own row. States: pending/approved/attached/denied.
+-- ``direction`` separates the INBOUND hello (a remote pairing with us —
+-- our relay's dashboard decides it, keys are pinned on approval) from
+-- the OUTBOUND offer (our own hello, bookkeeping so it is offered once;
+-- never mirrored, never pinned). Default = inbound.
+CREATE TABLE IF NOT EXISTS pairings (
+    transport     TEXT NOT NULL,
+    cluster_id    TEXT NOT NULL,
+    direction     TEXT NOT NULL DEFAULT 'inbound',
+    fingerprint   TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    route         TEXT,
+    key_offer     TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    sign_public_key   TEXT NOT NULL DEFAULT '',
+    sign_fingerprint  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (transport, cluster_id, direction)
+);
+CREATE INDEX IF NOT EXISTS idx_pairings_cluster ON pairings(cluster_id);
+CREATE INDEX IF NOT EXISTS idx_pairings_state   ON pairings(state);
+-- T-114 capability exchange: the receiver-side dedupe state (one row per
+-- sender cluster — identical content is applied once, whichever transport,
+-- replay or re-send delivered it) plus the remote capability catalog the
+-- exchanges mirror in (per-(cluster, capability) primary keys: a capability
+-- is ONE row per cluster, never a double entry). Replace-mode: a fresh
+-- exchange for a cluster replaces its whole previous set.
+CREATE TABLE IF NOT EXISTS exchanges (
+    cluster_id    TEXT PRIMARY KEY,
+    content_hash  TEXT NOT NULL,
+    sender_routes TEXT,               -- JSON list: the sender's routes toward us
+    arrival_route TEXT,               -- the route the last exchange ran on
+    applied_at    TEXT NOT NULL
+);
+-- T-117 schema-hash pinning: the expected interface form of every imported
+-- capability, keyed (cluster_id, capability) — exactly the instance
+-- granularity of the drift rule: the pinned form is what an applied
+-- exchange's offer/schema_hash must match, drift INVALIDATES the instance
+-- (state 'invalid') until the pinned form returns, and only that instance.
+-- An empty schema_hash pins the form as "unknown" (the first concrete
+-- form seen at import is adopted once, then guarded).
+CREATE TABLE IF NOT EXISTS capability_pins (
+    cluster_id  TEXT NOT NULL,
+    capability  TEXT NOT NULL,
+    schema_hash TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL,
+    pinned_at   TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_capability_pins_state ON capability_pins(state);
+CREATE TABLE IF NOT EXISTS remote_offers (
+    cluster_id TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    offer      TEXT,                  -- verbatim JSON of the offer entry
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_remote_offers_cluster ON remote_offers(cluster_id);
+CREATE TABLE IF NOT EXISTS remote_subscriptions (
+    cluster_id   TEXT NOT NULL,
+    capability   TEXT NOT NULL,
+    subscription TEXT,                -- verbatim JSON of the subscription entry
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (cluster_id, capability)
+);
+CREATE INDEX IF NOT EXISTS idx_remote_subscriptions_cluster
+    ON remote_subscriptions(cluster_id);
+-- T-116/T-119/T-121: the fair-use credit budget per (cluster, capability)
+-- and window (``window_key`` = ``day:<YYYY-MM-DD>`` for the daily budget,
+-- ``rate:<YYYY-MM-DDTHH:MM>`` for the UTC-minute pacing window). One
+-- durable place instead of loose JSON files; the budget key is
+-- (cluster, capability) — a route/transport never enters it, so a
+-- transport change cannot open a second budget (Grant-Key contract).
+CREATE TABLE IF NOT EXISTS fairuse_counters (
+    cluster     TEXT NOT NULL,
+    capability  TEXT NOT NULL,
+    window_key  TEXT NOT NULL,
+    count       INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (cluster, capability, window_key)
+);
+CREATE INDEX IF NOT EXISTS idx_fairuse_counters_key
+    ON fairuse_counters(cluster, capability);
+-- T-249: the async return leg — a result arriving with no open stage is
+-- PERSISTED (never silently dropped) and becomes pollable via
+-- GET /fed/v1/results/{id}. Keyed by the result message's own
+-- ``message_id`` (the wire jti); ``remote_task_id`` carries the originator's
+-- stage id so that side can also poll by correlation. ``payload`` stores
+-- the full plaintext envelope (the result message itself).
+CREATE TABLE IF NOT EXISTS results (
+    message_id     TEXT PRIMARY KEY,
+    remote_task_id TEXT NOT NULL DEFAULT '',
+    remote         TEXT NOT NULL DEFAULT '',
+    capability     TEXT,
+    payload        TEXT,
+    received_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_results_remote_task_id
+    ON results(remote_task_id);
 """
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _utcnow_iso() -> str:
@@ -212,6 +318,30 @@ class MetadataIndex:
                     "ALTER TABLE correlations "
                     "ADD COLUMN remote TEXT NOT NULL DEFAULT ''"
                 )
+            # T-113 migration: pairings tables created before the
+            # direction split have no ``direction`` column — add it and
+            # index the existing rows as inbound (they were inbound hellos).
+            p_cols = {
+                r["name"]
+                for r in self._conn.execute(
+                    "PRAGMA table_info(pairings)"
+                ).fetchall()
+            }
+            if p_cols and "direction" not in p_cols:
+                self._conn.execute(
+                    "ALTER TABLE pairings "
+                    "ADD COLUMN direction TEXT NOT NULL DEFAULT 'inbound'"
+                )
+            # T-252 migration: pairings tables created before the sign-key
+            # offer (T-113-Nachtrag) have no sign columns — pre-existing
+            # rows mount unpinned (no sign key: the resolution falls back
+            # to the configured ``sign_public_key`` with a warning).
+            for sign_col in ("sign_public_key", "sign_fingerprint"):
+                if p_cols and sign_col not in p_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE pairings "
+                        f"ADD COLUMN {sign_col} TEXT NOT NULL DEFAULT ''"
+                    )
         # PRAGMAs for durability on cheap single-writer workloads.
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -231,10 +361,10 @@ class MetadataIndex:
             except Exception:  # noqa: BLE001
                 pass
 
-    def __enter__(self) -> "MetadataIndex":
+    def __enter__(self) -> MetadataIndex:
         return self
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         self.close()
 
     # ------------------------------------------------------------------ #
@@ -536,6 +666,113 @@ class MetadataIndex:
             return (cur.rowcount or 0) > 0
 
     # ------------------------------------------------------------------ #
+    # results store (T-249 — the async return leg)
+    # ------------------------------------------------------------------ #
+
+    def set_result(
+        self,
+        message_id: str,
+        *,
+        remote_task_id: str = "",
+        remote: str = "",
+        capability: str = "",
+        envelope: dict[str, Any],
+    ) -> None:
+        """Persist a result message with no open stage (T-249).
+
+        A result that arrives whenever it suits the channel — with no
+        correlation left to resolve — must LAND, not be dropped: the row is
+        keyed by the result message's own ``message_id`` and is served by
+        ``GET /fed/v1/results/{id}`` afterwards (persist + poll;
+        ``envelope`` is the full plaintext result message). An idempotent
+        upsert: a re-delivered message (after the replay guard's TTL) stores
+        the same row again.
+        """
+        if not message_id:
+            raise ValueError("message_id must be non-empty")
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO results "
+                "(message_id, remote_task_id, remote, capability, payload, received_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    message_id,
+                    remote_task_id,
+                    remote,
+                    capability or None,
+                    json.dumps(envelope, sort_keys=True, separators=(",", ":")),
+                    _utcnow_iso(),
+                ),
+            )
+
+    def get_result(self, lookup_id: str) -> dict[str, Any] | None:
+        """Fetch a persisted result (T-249).
+
+        ``lookup_id`` is the result message's own ``message_id``; when no
+        such row exists the store falls back to the originator's
+        ``remote_task_id`` (the stage id it correlates on — the originator
+        never saw the executor's message id), newest first.
+
+        Returns the stored record as
+        ``{message_id, remote_task_id, remote, capability, result, received_at}``
+        (``result`` = the decrypted plaintext envelope). ``None`` when the
+        id is unknown.
+        """
+        if not lookup_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM results WHERE message_id = ?", (lookup_id,)
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM results WHERE remote_task_id = ? "
+                    "ORDER BY received_at DESC, message_id ASC LIMIT 1",
+                    (lookup_id,),
+                ).fetchone()
+        return self._result_row_to_dict(row)
+
+    def get_result_for_peer(
+        self, lookup_id: str, peer: str
+    ) -> dict[str, Any] | None:
+        """Peer-scoped :meth:`get_result` (F3 — the authenticated peer may
+        only poll results recorded on its own channel: the row's ``remote``
+        (the attribution the result message carried with it at arrival)
+        must match. The un-scoped lookup stays for the legacy shared mode).
+        """
+        if not lookup_id or not peer:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM results WHERE message_id = ? AND remote = ?",
+                (lookup_id, peer),
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM results WHERE remote_task_id = ? "
+                    "AND remote = ? "
+                    "ORDER BY received_at DESC, message_id ASC LIMIT 1",
+                    (lookup_id, peer),
+                ).fetchone()
+        return self._result_row_to_dict(row)
+
+    def _result_row_to_dict(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        try:
+            envelope = json.loads(row["payload"]) if row["payload"] else {}
+        except (json.JSONDecodeError, TypeError):
+            envelope = {}
+        return {
+            "message_id": row["message_id"],
+            "remote_task_id": row["remote_task_id"],
+            "remote": row["remote"],
+            "capability": row["capability"],
+            "result": envelope,
+            "received_at": row["received_at"],
+        }
+
+    # ------------------------------------------------------------------ #
     # aggregate queries
     # ------------------------------------------------------------------ #
 
@@ -615,6 +852,627 @@ class MetadataIndex:
             return int(row["n"]) if row else 0
 
     # ------------------------------------------------------------------ #
+    # fair-use counters (T-116/T-119/T-121 — the credit budget in state.db)
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _fairuse_kind(window_key: str) -> str | None:
+        """``"rate"`` / ``"day"`` / ``None`` for an unknown window key."""
+        if window_key.startswith("rate:"):
+            return "rate"
+        if window_key.startswith("day:"):
+            return "day"
+        return None
+
+    def fairuse_window_count(
+        self, cluster: str, capability: str, window_key: str
+    ) -> int:
+        """Read one fair-use window's budget count (no mutation)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT count FROM fairuse_counters "
+                "WHERE cluster = ? AND capability = ? AND window_key = ?",
+                (cluster, capability, window_key),
+            ).fetchone()
+            return int(row["count"]) if row else 0
+
+    def bump_fairuse_window(
+        self,
+        cluster: str,
+        capability: str,
+        window_key: str,
+        *,
+        amount: int = 1,
+    ) -> int:
+        """Credit one claim to a fair-use window; return the new count.
+
+        Atomic upsert (one ``INSERT ... ON CONFLICT`` per call). The write
+        also rolls the window: stale windows of the SAME kind for the same
+        (cluster, capability) key are pruned on every bump, so the counter
+        table stays bounded to the current window (+ the day's history) —
+        the same rolling semantics as the removed per-day JSON files.
+        """
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO fairuse_counters "
+                "(cluster, capability, window_key, count, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(cluster, capability, window_key) "
+                "DO UPDATE SET count = count + excluded.count, "
+                "updated_at = excluded.updated_at",
+                (cluster, capability, window_key, amount, _utcnow_iso()),
+            )
+            row = self._conn.execute(
+                "SELECT count FROM fairuse_counters "
+                "WHERE cluster = ? AND capability = ? AND window_key = ?",
+                (cluster, capability, window_key),
+            ).fetchone()
+            count = int(row["count"]) if row else 0
+            kind = self._fairuse_kind(window_key)
+            if kind is not None and amount > 0:
+                # rolling: windows of the same kind that ended before this
+                # one are history (ISO window keys compare lexicographically
+                # in chronological order)
+                self._conn.execute(
+                    "DELETE FROM fairuse_counters "
+                    "WHERE cluster = ? AND capability = ? "
+                    "AND window_key LIKE ? AND window_key < ?",
+                    (cluster, capability, f"{kind}:%", window_key),
+                )
+            return count
+
+    def fairuse_rows(self, cluster: str, capability: str) -> list[dict[str, Any]]:
+        """Introspection: every window row of one budget key.
+
+        ``[{kind, window_key, count}]`` — used by tests and the dashboard.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT window_key, count FROM fairuse_counters "
+                "WHERE cluster = ? AND capability = ? "
+                "ORDER BY window_key",
+                (cluster, capability),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            out.append(
+                {
+                    "kind": self._fairuse_kind(str(row["window_key"])) or "other",
+                    "window_key": str(row["window_key"]),
+                    "count": int(row["count"]),
+                }
+            )
+        return out
+
+    # ------------------------------------------------------------------ #
+    # pairing gate (T-113) — one row per Hello (Transport × Partner)
+    # ------------------------------------------------------------------ #
+
+    DIRECTION_INBOUND = "inbound"
+    DIRECTION_OUTBOUND = "outbound"
+
+    @staticmethod
+    def _pairing_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "transport": row["transport"],
+            "cluster_id": row["cluster_id"],
+            # Rows from a pre-direction-split DB migrate as inbound.
+            "direction": row["direction"] if "direction" in row.keys() else "inbound",
+            "fingerprint": row["fingerprint"],
+            "state": row["state"],
+            "route": row["route"] or "",
+            "key_offer": row["key_offer"] or "",
+            # T-252: the offered Ed25519 sign key + its claimed fingerprint
+            # (pre-T-252 rows read empty = unpinned, config fallback).
+            "sign_public_key": row["sign_public_key"]
+            if "sign_public_key" in row.keys() else "",
+            "sign_fingerprint": row["sign_fingerprint"]
+            if "sign_fingerprint" in row.keys() else "",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_pairing(
+        self,
+        *,
+        transport: str,
+        cluster_id: str,
+        fingerprint: str,
+        state: str,
+        route: str = "",
+        key_offer: str = "",
+        sign_public_key: str = "",
+        sign_fingerprint: str = "",
+        created_at: str | None = None,
+        direction: str = "inbound",
+    ) -> bool:
+        """Insert or replace one pairing row.
+
+        Key: ``(transport, cluster_id, direction)`` — the inbound hello (a
+        remote pairing with us) and the outbound offer (our own hello) are
+        different gate units on the same channel. ``created_at`` defaults to
+        now; on replace the original ``created_at`` is kept. The sign fields
+        (T-252) carry the hello's offered Ed25519 verify key + stamped
+        fingerprint (empty for a pre-W10 remote = unpinned).
+        """
+        ts = created_at or _utcnow_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT created_at FROM pairings WHERE transport = ? "
+                "AND cluster_id = ? AND direction = ?",
+                (transport, cluster_id, direction),
+            ).fetchone()
+            if existing is not None and existing["created_at"]: 
+                ts = existing["created_at"]
+            cur = self._conn.execute(
+                "INSERT OR REPLACE INTO pairings "
+                "(transport, cluster_id, direction, fingerprint, state, "
+                " route, key_offer, sign_public_key, sign_fingerprint, "
+                " created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (transport, cluster_id, direction, fingerprint, state,
+                 route, key_offer, sign_public_key, sign_fingerprint,
+                 ts, _utcnow_iso()),
+            )
+            return cur.rowcount > 0
+
+    def pairing_get(
+        self,
+        transport: str,
+        cluster_id: str,
+        *,
+        direction: str = "inbound",
+    ) -> dict[str, Any] | None:
+        """Return one pairing row (default: the inbound hello), or ``None``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pairings WHERE transport = ? AND cluster_id = ? "
+                "AND direction = ?",
+                (transport, cluster_id, direction),
+            ).fetchone()
+        return self._pairing_row_to_dict(row) if row else None
+
+    def pairings_for_cluster(self, cluster_id: str) -> list[dict[str, Any]]:
+        """All pairing rows for one remote cluster (every transport).
+
+        Both directions are returned; callers that care about the inbound
+        hello (pinning, spoof checks, mirror) filter on ``direction``.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pairings WHERE cluster_id = ? "
+                "ORDER BY created_at ASC",
+                (cluster_id,),
+            ).fetchall()
+        return [self._pairing_row_to_dict(r) for r in rows]
+
+    def pairings_by_fingerprint(
+        self, fingerprint: str, *, direction: str = "inbound"
+    ) -> list[dict[str, Any]]:
+        """Pairing rows bound to one key fingerprint (F3 identity check).
+
+        Matches the identity ``fingerprint`` **and** the T-252
+        ``sign_fingerprint`` column (a v2 envelope's ``sender_fp`` is the
+        fingerprint of the sender's Ed25519 verify key; a v1 channel's is
+        the static identity key's). Inbound rows by default.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pairings WHERE direction = ? "
+                "AND (fingerprint = ? OR sign_fingerprint = ?)",
+                (direction, fingerprint, fingerprint),
+            ).fetchall()
+        return [self._pairing_row_to_dict(r) for r in rows]
+
+    def pairings_by_state(
+        self,
+        state: str,
+        *,
+        direction: str = "inbound",
+    ) -> list[dict[str, Any]]:
+        """All pairing rows in ``state`` (default: inbound only).
+
+        The heartbeat mirror reads inbound/pending; the pairing cycle reads
+        outbound offers with ``direction="outbound"``.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pairings WHERE state = ? AND direction = ? "
+                "ORDER BY created_at ASC",
+                (state, direction),
+            ).fetchall()
+        return [self._pairing_row_to_dict(r) for r in rows]
+
+    def update_pairing_state(
+        self,
+        transport: str,
+        cluster_id: str,
+        state: str,
+        *,
+        direction: str = "inbound",
+    ) -> bool:
+        """Set a pairing's state (+ ``updated_at``). ``False`` if unknown."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pairings SET state = ?, updated_at = ? "
+                "WHERE transport = ? AND cluster_id = ? AND direction = ?",
+                (state, _utcnow_iso(), transport, cluster_id, direction),
+            )
+            return cur.rowcount > 0
+
+    def pairing_state_counts(
+        self,
+        *,
+        direction: str = "inbound",
+    ) -> dict[str, int]:
+        """Row counts per pairing state (status-file summary)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT state, COUNT(*) AS n FROM pairings WHERE direction = ? "
+                "GROUP BY state",
+                (direction,),
+            ).fetchall()
+        return {str(r["state"]): int(r["n"]) for r in rows}
+
+    def delete_pairing(
+        self,
+        transport: str,
+        cluster_id: str,
+        *,
+        direction: str = "inbound",
+    ) -> bool:
+        """Remove one pairing row. Returns ``True`` if removed."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM pairings WHERE transport = ? AND cluster_id = ? "
+                "AND direction = ?",
+                (transport, cluster_id, direction),
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------ #
+    # capability exchange (T-114) — dedupe state + remote catalog
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _offer_capability(entry: Any) -> str:
+        """The capability key of an offer/subscription entry (name wins)."""
+        if isinstance(entry, dict):
+            return str(entry.get("name") or entry.get("capability") or "")
+        if isinstance(entry, str):
+            return entry
+        return ""
+
+    def exchange_state(self, cluster_id: str) -> dict[str, Any] | None:
+        """The last processed exchange of a sender cluster, or ``None``."""
+        if not cluster_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM exchanges WHERE cluster_id = ?", (cluster_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            routes = json.loads(row["sender_routes"]) if row["sender_routes"] else []
+        except (json.JSONDecodeError, TypeError):
+            routes = []
+        return {
+            "cluster_id": row["cluster_id"],
+            "content_hash": row["content_hash"],
+            "sender_routes": routes,
+            "arrival_route": row["arrival_route"] or "",
+            "applied_at": row["applied_at"],
+        }
+
+    def record_exchange(
+        self,
+        cluster_id: str,
+        content_hash: str,
+        *,
+        sender_routes: list[Any] | None = None,
+        arrival_route: str = "",
+    ) -> bool:
+        """Upsert the dedupe state of a sender cluster (INSERT OR REPLACE)."""
+        if not cluster_id:
+            raise ValueError("cluster_id must be non-empty")
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR REPLACE INTO exchanges "
+                "(cluster_id, content_hash, sender_routes, arrival_route, applied_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    cluster_id,
+                    content_hash,
+                    json.dumps(sender_routes or [], sort_keys=True),
+                    arrival_route,
+                    _utcnow_iso(),
+                ),
+            )
+            return cur.rowcount > 0
+
+    def _replace_remote_entries(
+        self,
+        table: str,
+        cluster_id: str,
+        entries: list[Any],
+        *,
+        column: str,
+    ) -> int:
+        """Replace one cluster's mirrored entries (transactional, one lock)."""
+        stored: list[tuple[str, str]] = []
+        for entry in entries:
+            capability = self._offer_capability(entry)
+            if not capability:
+                log.warning("skipping unnamed %s entry for %s", table, cluster_id)
+                continue
+            stored.append(
+                (capability, json.dumps(entry, sort_keys=True, default=str))
+            )
+        with self._lock:
+            self._conn.execute(
+                f"DELETE FROM {table} WHERE cluster_id = ?", (cluster_id,)
+            )
+            ts = _utcnow_iso()
+            for capability, blob in stored:
+                self._conn.execute(
+                    f"INSERT INTO {table} "
+                    f"(cluster_id, capability, {column}, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (cluster_id, capability, blob, ts),
+                )
+            return len(stored)
+
+    def replace_remote_offers(self, cluster_id: str, offers: list[Any]) -> int:
+        """Mirror a sender's offered capabilities, replacing its whole set.
+
+        Key (cluster_id, capability): a capability reachable over several
+        routes or arriving twice is ONE row (T-114 dedupe at the storage
+        layer). Returns the number of stored offers.
+        """
+        return self._replace_remote_entries(
+            "remote_offers", cluster_id, list(offers or []), column="offer"
+        )
+
+    def replace_remote_subscriptions(
+        self, cluster_id: str, subscriptions: list[Any]
+    ) -> int:
+        """Mirror a sender's open subscriptions, replacing its whole set."""
+        return self._replace_remote_entries(
+            "remote_subscriptions", cluster_id, list(subscriptions or []),
+            column="subscription",
+        )
+
+    @staticmethod
+    def _remote_entries(
+        rows: list[sqlite3.Row], *, column: str, extra: str
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                blob = json.loads(row[column]) if row[column] else None
+            except (json.JSONDecodeError, TypeError):
+                blob = row[column]
+            out.append(
+                {
+                    "cluster_id": row["cluster_id"],
+                    "capability": row["capability"],
+                    extra: blob,
+                    "updated_at": row["updated_at"],
+                }
+            )
+        return out
+
+    def remote_offers(
+        self, cluster_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The mirrored remote offers (all clusters when ``None``)."""
+        with self._lock:
+            if cluster_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_offers WHERE cluster_id = ? "
+                    "ORDER BY cluster_id, capability",
+                    (cluster_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_offers ORDER BY cluster_id, capability"
+                ).fetchall()
+        return self._remote_entries(rows, column="offer", extra="offer")
+
+    def remote_subscriptions(
+        self, cluster_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The mirrored remote open subscriptions (all clusters when ``None``)."""
+        with self._lock:
+            if cluster_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_subscriptions WHERE cluster_id = ? "
+                    "ORDER BY cluster_id, capability",
+                    (cluster_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM remote_subscriptions "
+                    "ORDER BY cluster_id, capability"
+                ).fetchall()
+        return self._remote_entries(
+            rows, column="subscription", extra="subscription"
+        )
+
+    # ------------------------------------------------------------------ #
+    # schema-hash pinning (T-117) — the expected form of imported caps
+    # ------------------------------------------------------------------ #
+
+    PIN_PINNED = "pinned"
+    PIN_INVALID = "invalid"
+
+    @staticmethod
+    def _schema_hash_text(schema_hash: object) -> str:
+        """Normalise an arriving fingerprint to its stored (`''`-able) form."""
+        if isinstance(schema_hash, str):
+            return schema_hash
+        if schema_hash is None:
+            return ""
+        return str(schema_hash)
+
+    def import_pin_check(
+        self, cluster_id: str, capability: str, schema_hash: object
+    ) -> str:
+        """The import gate: pin the expected form, detect drift (T-117).
+
+        Applied on every fresh exchange import for each offer entry. The
+        arriving ``schema_hash`` is compared against the pinned (expected)
+        form of this instance — ``(cluster_id, capability)``:
+
+        * no pin yet → the arriving form is pinned (an empty form pins
+          "form unknown", state ``pinned``);
+        * pin without a concrete form and the import carries one → the
+          first form seen is ADOPTED (one-shot — an unknown form cannot
+          guard anything yet);
+        * arriving form equals the pinned one → ``pinned`` (after drift,
+          only the exact pinned form revives the instance);
+        * anything else (drift) → ``INVALID``: the instance is invalidated,
+          the pinned expectation is kept (the form is guarded, never moved).
+
+        Returns the resulting state, ``PIN_PINNED`` or ``PIN_INVALID``. The
+        remote-offer mirror is untouched — the pin verdict only decides the
+        instance's usability (the claimable report, the claim routing and
+        the listener's task gate).
+        """
+        if not cluster_id or not capability:
+            raise ValueError(
+                "import_pin_check needs a cluster_id and a capability"
+            )
+        arriving = self._schema_hash_text(schema_hash)
+        now = _utcnow_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT schema_hash, state FROM capability_pins "
+                "WHERE cluster_id = ? AND capability = ?",
+                (cluster_id, capability),
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO capability_pins "
+                    "(cluster_id, capability, schema_hash, state, "
+                    " pinned_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (cluster_id, capability, arriving, self.PIN_PINNED,
+                     now, now),
+                )
+                return self.PIN_PINNED
+            expected = row["schema_hash"] or ""
+            if arriving and not expected:
+                # first concrete form for an instance pinned as "unknown"
+                self._conn.execute(
+                    "UPDATE capability_pins SET schema_hash = ?, state = ?, "
+                    "updated_at = ? WHERE cluster_id = ? AND capability = ?",
+                    (arriving, self.PIN_PINNED, now, cluster_id, capability),
+                )
+                return self.PIN_PINNED
+            if arriving and expected:
+                if arriving == expected:
+                    self._conn.execute(
+                        "UPDATE capability_pins SET state = ?, updated_at = ? "
+                        "WHERE cluster_id = ? AND capability = ?",
+                        (self.PIN_PINNED, now, cluster_id, capability),
+                    )
+                    return self.PIN_PINNED
+                # drift: the expectation stays, the instance dies
+                self._conn.execute(
+                    "UPDATE capability_pins SET state = ?, updated_at = ? "
+                    "WHERE cluster_id = ? AND capability = ?",
+                    (self.PIN_INVALID, now, cluster_id, capability),
+                )
+                return self.PIN_INVALID
+            # no fingerprint in the import → the pin is untouched (form
+            # unknown legs stay readable, never adopted backwards)
+            return (
+                row["state"]
+                if row["state"] in (self.PIN_PINNED, self.PIN_INVALID)
+                else self.PIN_PINNED
+            )
+
+    def task_pin_check(
+        self, cluster_id: str, capability: str, schema_hash: object
+    ) -> str | None:
+        """The task-leg compare: read-only, never writes the pin (T-117).
+
+        Returns ``"mismatch"`` when the arriving ``schema_hash`` disagrees
+        with the pinned form — or when the pinned instance is invalidated —
+        and ``None`` when the task may pass (no pin, no arriving fingerprint
+        to compare, or the pinned form). The compare is the listener's
+        check; only an applied exchange can change the pin.
+        """
+        if not cluster_id or not capability:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT schema_hash, state FROM capability_pins "
+                "WHERE cluster_id = ? AND capability = ?",
+                (cluster_id, capability),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["state"] == self.PIN_INVALID:
+            return "mismatch"
+        expected = row["schema_hash"] or ""
+        arriving = self._schema_hash_text(schema_hash)
+        if not expected or not arriving:
+            return None
+        return None if arriving == expected else "mismatch"
+
+    def imported_caps(self) -> list[dict[str, Any]]:
+        """The import view of the remote catalog (T-117).
+
+        Every mirrored offer (``remote_offers``) joined with its pin:
+        ``{"cluster_id", "capability", "name", "schema_hash", "state",
+        "offer"}`` — the namespaced ``name`` is the DEC form
+        ``federation:<cluster_id>:<capability>``, ``offer`` is the mirrored
+        entry verbatim (the grant fields T-116 read; ``None`` when the
+        mirror predates the feature). Rows whose mirror predates the pin
+        resolve to an empty fingerprint and the ``pinned`` state
+        (status-quo-ante: claimable, form unknown). The full table is
+        returned — CALLERS decide by ``state`` (and by the grant fields)
+        what is usable (drifted instances stay visible for the dashboard,
+        unused for claims).
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT o.cluster_id AS cluster_id, o.capability AS capability,"
+                " p.schema_hash AS schema_hash, p.state AS state,"
+                " o.offer AS offer_blob"
+                " FROM remote_offers o"
+                " LEFT JOIN capability_pins p"
+                "   ON o.cluster_id = p.cluster_id"
+                "  AND o.capability = p.capability"
+                " ORDER BY o.cluster_id, o.capability"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            blob = row["offer_blob"]
+            try:
+                offer = json.loads(blob) if blob else None
+            except (json.JSONDecodeError, TypeError):
+                offer = None
+            out.append(
+                {
+                    "cluster_id": row["cluster_id"],
+                    "capability": row["capability"],
+                    "name": namespaced(row["cluster_id"], row["capability"]),
+                    "schema_hash": row["schema_hash"] or "",
+                    "offer": offer,
+                    "state": (
+                        row["state"]
+                        if row["state"] in (self.PIN_PINNED, self.PIN_INVALID)
+                        else self.PIN_PINNED
+                    ),
+                }
+            )
+        return out
+
+
+    # ------------------------------------------------------------------ #
     # maintenance
     # ------------------------------------------------------------------ #
 
@@ -635,7 +1493,7 @@ class MetadataIndex:
         # created_at is ISO8601 with timezone; comparing lexicographically
         # against an ISO8601 cutoff is safe.
         cutoff_dt = datetime.fromtimestamp(
-            _utcnow().timestamp() - ttl_seconds, tz=timezone.utc
+            _utcnow().timestamp() - ttl_seconds, tz=UTC
         )
         cutoff = cutoff_dt.isoformat()
         terminal = [s.value for s in TERMINAL_STATES]

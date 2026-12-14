@@ -53,6 +53,17 @@ def state_db_path(remote_name: str) -> Path:
     return remote_root(remote_name) / "state.db"
 
 
+def node_state_db_path() -> Path:
+    """Return the **node-level** ``state.db`` (T-113 pairing gate store).
+
+    Distinct from the per-remote ``state_db_path`` message indices: the
+    pairing gate spans every transport × partner, so its rows live in one
+    node-wide database (``<federation_root>/state.db``). Does not create
+    parent dirs — :class:`federation.index.MetadataIndex` creates them.
+    """
+    return federation_root() / "state.db"
+
+
 def ensure_federation_dirs(remote_name: str) -> tuple[Path, Path]:
     """Create and return ``(inbox, outbox)`` for a remote connection.
 

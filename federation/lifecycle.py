@@ -51,12 +51,15 @@ import json
 import logging
 import os
 import random
+import sqlite3
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from federation.crypto import ReplayCache
 
@@ -175,6 +178,10 @@ EVENT_NAMES: frozenset[str] = frozenset(
         "MESSAGE_REJECTED",
         "MESSAGE_ARCHIVED",
         "MESSAGE_EXPIRED",
+        "PAIRING_SPOOF_ALARM",
+        # F3 (security review 2026-12-13): the _origin.peer claim vs the
+        # verified sender fingerprint mismatch on the task leg.
+        "PAIRING_IDENTITY_MISMATCH",
     }
 )
 
@@ -318,7 +325,7 @@ class Lifecycle:
 
     # -- retry -----------------------------------------------------------
 
-    def record_retry(self, policy: "RetryPolicy") -> float:
+    def record_retry(self, policy: RetryPolicy) -> float:
         """Record one retry attempt. Returns the next backoff delay (s).
 
         Increments ``retry_count``; if that exceeds the policy's
@@ -515,12 +522,155 @@ class ReplayGuard:
         with self._lock:
             return self._cache.prune()
 
+    def release(self, message_id: str) -> bool:
+        """Forget one seen id (F6 rollback contract).
+
+        Frees the dedupe slot so a rolled-back inbox write can re-enter
+        with the same ``message_id`` — a retry must get a fresh
+        ``check_and_add`` (``True``), never a false 409 replay.
+        """
+        with self._lock:
+            return self._cache.release(message_id)
+
     def __contains__(self, message_id: str) -> bool:
         with self._lock:
             return message_id in self._cache
 
     def __len__(self) -> int:
         return len(self._cache)
+
+
+#: Default TTL of the persistent replay guard: 30 days (F2). Messages
+#: older than the listener's freshness window can never legally arrive
+#: again, so a month of dedupe history bounds the replay surface.
+PERSISTENT_REPLAY_TTL = 30 * 24 * 3600.0
+
+_PERSISTENT_REPLAY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS replay_seen (
+    message_id TEXT PRIMARY KEY,
+    seen_at    TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+"""
+
+
+class PersistentReplayGuard:
+    """The durable replay guard (F2): dedupe that survives a restart.
+
+    Same ``check_and_add``/``release`` contract as :class:`ReplayGuard`
+    (a replay returns ``False`` + emits ``MESSAGE_REJECTED``; a release
+    frees the slot so a rolled-back write can retry), backed by the
+    ``replay_seen`` table in the node-level ``state.db`` instead of an
+    in-memory map. The in-memory guard forgets everything on a listener
+    restart — after a crash+restart an at-least-once re-send would be
+    accepted a second time; the persistent one keeps the row.
+
+    Pruning is amortised: every 1000th check drops the expired rows.
+    """
+
+    _CHECKS_PER_PRUNE = 1000
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        ttl: float = PERSISTENT_REPLAY_TTL,
+    ) -> None:
+        # A node-level state.db is usually wired as a MetadataIndex; it is
+        # accepted directly (any object with a ``db_path`` attribute) and
+        # unwrapped to the PATH that is the source of truth.
+        _raw: Any = db_path  # a MetadataIndex/anything with .db_path also works
+        if hasattr(_raw, "db_path"):
+            _raw = _raw.db_path
+        if not isinstance(_raw, str) and not isinstance(_raw, Path):
+            raise ValueError("db_path must be a path or MetadataIndex")
+        if str(_raw) == ":memory:":
+            raise ValueError(
+                "PersistentReplayGuard needs a durable path (got ':memory:')"
+            )
+        self.db_path = Path(_raw)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.ttl = float(ttl)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(
+            str(self.db_path), check_same_thread=False, isolation_level=None
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(_PERSISTENT_REPLAY_SCHEMA)
+        self._checks_since_prune = 0
+
+    # -- time helpers (ISO-8601 UTC, sort-key stable) ---------------------
+
+    def _now(self) -> "datetime":
+        return datetime.now(UTC)
+
+    def _expires_at(self, now: "datetime") -> str:
+        return (now + timedelta(seconds=self.ttl)).isoformat()
+
+    # -- the ReplayGuard contract ----------------------------------------
+
+    def check_and_add(self, message_id: str) -> bool:
+        now = self._now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT expires_at FROM replay_seen WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            fresh = row is None or _parse_stored(row["expires_at"]) <= now
+            if fresh:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO replay_seen "
+                    "(message_id, seen_at, expires_at) VALUES (?, ?, ?)",
+                    (message_id, now.isoformat(), self._expires_at(now)),
+                )
+            self._checks_since_prune += 1
+            if self._checks_since_prune >= self._CHECKS_PER_PRUNE:
+                self._checks_since_prune = 0
+                self._conn.execute(
+                    "DELETE FROM replay_seen WHERE expires_at < ?",
+                    (now.isoformat(),),
+                )
+        if not fresh:
+            emit_event("MESSAGE_REJECTED", message_id=message_id, reason="replay")
+        return fresh
+
+    def release(self, message_id: str) -> bool:
+        """Forget one seen id (F6 rollback contract: delete the row)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM replay_seen WHERE message_id = ?", (message_id,)
+            )
+            return cur.rowcount > 0
+
+    def prune(self) -> int:
+        """Drop expired rows now. Returns the number pruned."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM replay_seen WHERE expires_at < ?",
+                (self._now().isoformat(),),
+            )
+            return cur.rowcount
+
+    def __contains__(self, message_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT expires_at FROM replay_seen WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+        return row is not None and _parse_stored(row["expires_at"]) > self._now()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+def _parse_stored(stored: str) -> "datetime":
+    """Parse a stored ``expires_at`` ISO string (never raises)."""
+    try:
+        parsed = datetime.fromisoformat(stored)
+    except (ValueError, TypeError):
+        # A corrupt expiry must never reopen a seen id — treat as valid.
+        return datetime.max.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +709,7 @@ class LifecycleRegistry:
         with self._lock:
             return sum(1 for lc in self._by_id.values() if lc.state is state)
 
-    def pending_acks(self) -> list["Lifecycle"]:
+    def pending_acks(self) -> list[Lifecycle]:
         """Lifecycle objects currently in ``SENT`` / ``PENDING_REMOTE_RESPONSE``.
 
         These are the messages the sync loop must keep retrying until ACK.

@@ -28,9 +28,6 @@ from pathlib import Path
 import pytest
 
 from federation.ack import (
-    ACK_STATUS_ACCEPTED,
-    ACK_STATUS_FAILED,
-    ACK_STATUS_REJECTED,
     ReceiverAck,
     SenderAck,
     inbox_accepted,
@@ -46,7 +43,6 @@ from federation.lifecycle import (
     MessageState,
     ReplayGuard,
     RetryPolicy,
-    TERMINAL_STATES,
     atomic_write_bytes,
     atomic_write_json,
     emit_event,
@@ -488,9 +484,13 @@ def test_registry_duplicate_register_raises():
 
 def test_registry_count_in_state():
     reg = LifecycleRegistry()
-    a = Lifecycle(message_id="a"); a.queued()
-    b = Lifecycle(message_id="b"); b.queued(); b.sent()
-    c = Lifecycle(message_id="c"); c.queued()
+    a = Lifecycle(message_id="a")
+    a.queued()
+    b = Lifecycle(message_id="b")
+    b.queued()
+    b.sent()
+    c = Lifecycle(message_id="c")
+    c.queued()
     for lc in (a, b, c):
         reg.register(lc)
     assert reg.count_in_state(MessageState.QUEUED) == 2
@@ -499,9 +499,15 @@ def test_registry_count_in_state():
 
 def test_registry_pending_acks_lists_sent_and_pending_remote():
     reg = LifecycleRegistry()
-    a = Lifecycle(message_id="a"); a.queued(); a.sent()
-    b = Lifecycle(message_id="b"); b.queued(); b.sent(); b.pending_remote_response()
-    c = Lifecycle(message_id="c"); c.queued()
+    a = Lifecycle(message_id="a")
+    a.queued()
+    a.sent()
+    b = Lifecycle(message_id="b")
+    b.queued()
+    b.sent()
+    b.pending_remote_response()
+    c = Lifecycle(message_id="c")
+    c.queued()
     for lc in (a, b, c):
         reg.register(lc)
     pending = {lc.message_id for lc in reg.pending_acks()}

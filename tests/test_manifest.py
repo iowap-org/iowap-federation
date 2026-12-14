@@ -6,7 +6,6 @@ import pytest
 
 from federation.manifest import (
     ManifestError,
-    TransportManifest,
     load_manifest,
     scan_registry,
 )

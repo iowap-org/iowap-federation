@@ -1,22 +1,25 @@
-"""Integration tests for the T-103 SQLite metadata index wiring.
+"""Integration tests for the T-103 SQLite metadata index wiring (T-118 paths).
 
 These exercise the daemon / transport / listener / fairuse with a real
 ``MetadataIndex`` (backed by a tmp_path ``state.db``) to verify that:
 
-* the daemon mirrors forward + inbox message metadata into the index,
+* the daemon mirrors forward + inbox message metadata into the index
+  (indexed under the **recipient id** as the remote scope),
 * the index's ``count_in_flight`` / ``count_today`` back the heartbeat and
   fair-use daily cap,
 * the transport mirrors ACK outcomes (accepted → ARCHIVED, rejected →
   REJECTED, exhausted retries → FAILED) into the index,
 * the listener inserts + marks-processed every accepted inbox POST,
-* hash-partitioned outbox paths are used when an index is wired, and
-* terminal-state messages are archived + pruned on the sync sweep.
+* hash-partitioned per-transport outbox paths are used when an index is
+  wired, and
+* terminal-state messages are archived + pruned on the sync sweep
+  (found in both the transport outbox and legacy per-recipient dirs).
 """
 
 from __future__ import annotations
 
 import json
-import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +27,8 @@ import httpx
 import pytest
 
 from federation import paths as fed_paths
-from federation.config import NodeConfig, Peer
-from federation.fairuse import FairUse, FairUseRegistry
+from federation.config import NodeConfig, Recipient
+from federation.fairuse import FairUse, FairUseRegistry, day_window_key
 from federation.federation_node import FederationDaemon
 from federation.index import (
     MetadataIndex,
@@ -35,7 +38,6 @@ from federation.index import (
 from federation.lifecycle import MessageState, RetryPolicy
 from federation.listener import create_listener_app
 from federation.transports.http_transport import HttpTransport
-
 
 # --------------------------------------------------------------------- #
 # Shared fakes (mirror test_federation_node.py)
@@ -87,7 +89,6 @@ class FakeTransport:
         self.outbox_calls: list[Path] = []
         self.inbox_calls: list[Path] = []
         self.closed = False
-        self.index: MetadataIndex | None = None
 
     def sync_outbox(self, outbox_dir: Path) -> list[str]:
         self.outbox_calls.append(outbox_dir)
@@ -120,17 +121,27 @@ def isolated_fs(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def peer() -> Peer:
-    return Peer(id="fed-b", endpoint="https://fed-b:8791", token="fed_t_secret")
-
-
-@pytest.fixture
-def fed_config(peer: Peer) -> NodeConfig:
+def fed_config() -> NodeConfig:
     return NodeConfig(
         node_name="fed-a",
-        peers=[peer],
+        recipients=[
+            Recipient(
+                id="fed-b",
+                age_recipient="",
+                routes=("http~https://fed-b:8791",),
+            )
+        ],
         offer=[{"capability": "image.gen", "name": "image.gen"}],
     )
+
+
+def register(isolated_fs: Path, name: str, **manifest_kw) -> None:
+    """Drop ``registry/<name>.yaml`` (presence == registered)."""
+    import yaml as _yaml
+
+    reg = isolated_fs / "federation" / "registry"
+    reg.mkdir(parents=True, exist_ok=True)
+    (reg / f"{name}.yaml").write_text(_yaml.safe_dump({"name": name, **manifest_kw}, sort_keys=False))
 
 
 @pytest.fixture
@@ -152,7 +163,7 @@ def make_daemon(
     transport_factory=None,
     fairuse_registry: FairUseRegistry | None = None,
 ) -> FederationDaemon:
-    return FederationDaemon(
+    d = FederationDaemon(
         client,
         {"heartbeat_interval": 30},
         fed_config=fed_config,
@@ -162,32 +173,40 @@ def make_daemon(
         index=idx,
         fairuse_registry=fairuse_registry,
     )
+    d.registry.reconcile()
+    return d
 
 
-def _write_inbox(peer_id: str, fs: Path, env: dict[str, Any]) -> Path:
-    inbox = fs / "federation" / peer_id / "inbox"
+def _write_inbox(transport: str, fs: Path, env: dict[str, Any]) -> Path:
+    inbox = fs / "federation" / "inbox" / transport
     inbox.mkdir(parents=True, exist_ok=True)
     f = inbox / f"{env['message_id']}.json"
     f.write_text(json.dumps(env))
     return f
 
 
+def _http_manifest(daemon: FederationDaemon):
+    return daemon.registry.transports["http"]
+
+
 # --------------------------------------------------------------------- #
-# Daemon: forward writes partitioned outbox + inserts index row
+# Daemon: forward writes partitioned per-transport outbox + index row
 # --------------------------------------------------------------------- #
 
 def test_forward_uses_partitioned_outbox_and_inserts_index_row(
     fake_client, fed_config, isolated_fs, idx
 ):
+    register(isolated_fs, "http")
+    d = make_daemon(
+        fake_client, fed_config, isolated_fs, idx,
+        transport_factory=lambda manifest: FakeTransport(),
+    )
     fake_client._claims = [
         {"stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen",
          "payload": {"prompt": "cat"}}
     ]
-    d = make_daemon(fake_client, fed_config, isolated_fs, idx)
-    mid = d._claim_and_forward("image.gen")  # type: ignore[attr-defined]
-    # actually returns None; get the mid from the outbox file
-    assert mid is None
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    d._claim_and_forward("image.gen")
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     # partitioned: outbox/<xx>/<message_id>.json
     files = list(outbox.rglob("*.json"))
     assert len(files) == 1
@@ -197,7 +216,7 @@ def test_forward_uses_partitioned_outbox_and_inserts_index_row(
     # the partition subdir matches SHA256(mid)[:2]
     assert f.parent.name == partition_subdir(mid)
     assert f.parent.parent == outbox
-    # index row inserted at QUEUED
+    # index row inserted at QUEUED, attributed to the recipient scope
     row = idx.get(mid)
     assert row is not None
     assert row["state"] == "QUEUED"
@@ -210,15 +229,17 @@ def test_forward_uses_partitioned_outbox_and_inserts_index_row(
 
 def test_forward_without_index_uses_flat_outbox(fake_client, fed_config, isolated_fs):
     """No index → legacy flat outbox path (backwards compat)."""
-    fake_client._claims = [
-        {"stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen", "payload": {}}
-    ]
+    register(isolated_fs, "http")
     d = FederationDaemon(
         fake_client, {}, fed_config=fed_config, forward_caps=["image.gen"],
         base_dir=isolated_fs,
     )
+    d.registry.reconcile()
+    fake_client._claims = [
+        {"stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen", "payload": {}}
+    ]
     d._claim_and_forward("image.gen")
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     files = list(outbox.iterdir())
     assert len(files) == 1
     # flat — no partition subdir
@@ -238,8 +259,8 @@ def test_inbox_forward_marks_processed_in_index(
         "capability": "image.gen", "remote_task_id": "remote-st-9",
         "payload": {"prompt": "hi"},
     }
-    f = _write_inbox("fed-b", isolated_fs, env)
-    d._process_inbox_file(fed_config.peers[0], f)
+    f = _write_inbox("http", isolated_fs, env)
+    d._process_inbox_file("fed-b", f)
 
     row = idx.get("m-fwd-1")
     assert row is not None
@@ -250,6 +271,7 @@ def test_inbox_forward_marks_processed_in_index(
 def test_inbox_reply_advances_forward_row_to_completed(
     fake_client, fed_config, isolated_fs, idx
 ):
+    register(isolated_fs, "http")
     d = make_daemon(fake_client, fed_config, isolated_fs, idx)
     # 1. forward a stage → index row at QUEUED
     fake_client._claims = [
@@ -268,8 +290,8 @@ def test_inbox_reply_advances_forward_row_to_completed(
         "capability": "image.gen", "remote_task_id": "st-42",
         "payload": {"image": "data"},
     }
-    f = _write_inbox("fed-b", isolated_fs, reply)
-    action = d._process_inbox_file(fed_config.peers[0], f)
+    f = _write_inbox("http", isolated_fs, reply)
+    action = d._process_inbox_file("fed-b", f)
     assert action == "completed"
 
     # the forward message's index row advanced to COMPLETED
@@ -314,22 +336,43 @@ def test_heartbeat_falls_back_to_in_memory_when_no_index(
 def test_sync_sweep_archives_terminal_payloads(
     fake_client, fed_config, isolated_fs, idx
 ):
+    register(isolated_fs, "http")
     d = make_daemon(
         fake_client, fed_config, isolated_fs, idx,
-        transport_factory=lambda peer: FakeTransport(),
+        transport_factory=lambda manifest: FakeTransport(),
     )
-    # seed a FAILED message + its partitioned outbox file
+    # seed a FAILED message + its partitioned per-transport outbox file
     idx.insert("m-failed", state=MessageState.FAILED, remote="fed-b", capability="image.gen")
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     p = partition_path(outbox, "m-failed")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"message_id": "m-failed"}))
     assert p.exists()
 
-    archived = d._archive_terminal(fed_config.peers[0])
+    archived = d._archive_terminal("fed-b")
     assert archived >= 1
     archive = isolated_fs / "federation" / "fed-b" / "archive"
     assert (archive / "m-failed.json").exists()
+    assert not p.exists()
+
+
+def test_archive_sweep_finds_legacy_peer_dirs(
+    fake_client, fed_config, isolated_fs, idx
+):
+    """Pre-migration files in ``federation/<recipient>/outbox`` still archive."""
+    d = make_daemon(
+        fake_client, fed_config, isolated_fs, idx,
+        transport_factory=lambda manifest: FakeTransport(),
+    )
+    idx.insert("m-legacy", state=MessageState.FAILED, remote="fed-b")
+    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    p = partition_path(outbox, "m-legacy")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"message_id": "m-legacy"}))
+
+    archived = d._archive_terminal("fed-b")
+    assert archived >= 1
+    assert (isolated_fs / "federation" / "fed-b" / "archive" / "m-legacy.json").exists()
     assert not p.exists()
 
 
@@ -339,56 +382,63 @@ def test_sync_sweep_prunes_old_terminal_metadata(
     # short TTL so the sweep reaps the metadata row
     d = make_daemon(
         fake_client, fed_config, isolated_fs, idx,
-        transport_factory=lambda peer: FakeTransport(),
+        transport_factory=lambda manifest: FakeTransport(),
     )
     d._ttl_seconds = 0.0  # prune everything immediately
     idx.insert("m-failed", state=MessageState.FAILED, remote="fed-b")
     # bump created_at into the past by re-inserting with an old timestamp
-    from datetime import datetime, timedelta, timezone
-    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    from datetime import datetime, timedelta
+    old = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     idx.delete("m-failed")
     idx.insert("m-failed", state=MessageState.FAILED, remote="fed-b", created_at=old)
-    d._archive_terminal(fed_config.peers[0])
+    d._archive_terminal("fed-b")
     assert idx.get("m-failed") is None
 
 
-def test_sync_one_peer_advances_index_to_sent_for_accepted(
+def test_sync_one_transport_advances_index_to_sent_for_accepted(
     fake_client, fed_config, isolated_fs, idx
 ):
     transport = FakeTransport()
+    register(isolated_fs, "http")
     d = make_daemon(
         fake_client, fed_config, isolated_fs, idx,
-        transport_factory=lambda peer: transport,
+        transport_factory=lambda manifest: transport,
     )
     # seed a queued forward + outbox file
     idx.insert("m-q", state=MessageState.QUEUED, remote="fed-b", capability="image.gen")
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     p = partition_path(outbox, "m-q")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"message_id": "m-q"}))
 
-    d._sync_one_peer(fed_config.peers[0])
+    d._sync_one_transport(_http_manifest(d))
     assert idx.get_state("m-q") == "SENT"
 
 
 # --------------------------------------------------------------------- #
-# FairUse: index-backed count_today gates claims
+# FairUse: the durable counter store (T-121 — one budget in state.db)
 # --------------------------------------------------------------------- #
 
-def test_fairuse_index_backed_daily_cap_blocks(fake_client, fed_config, isolated_fs, idx):
-    """When an index is wired, count_today reads from it (not the file)."""
+def test_fairuse_counter_store_backs_the_daily_cap(
+    fake_client, fed_config, isolated_fs, idx,
+):
+    """T-121: the daemon's fair-use budget is read from the durable
+    ``fairuse_counters`` store — a claim consumed elsewhere (another
+    process, an earlier registry) still gates this daemon."""
     pol = FairUse(
         "image.gen", max_parallel=50, max_daily=2,
-        state_dir=isolated_fs, index=idx, remote="fed-b",
+        counters=idx,
     )
     reg = FairUseRegistry(enforce=True, policies={"image.gen": pol})
     d = make_daemon(
         fake_client, fed_config, isolated_fs, idx,
         fairuse_registry=reg,
     )
-    # seed the index with 2 forwarded messages created today (so count_today == 2)
-    idx.insert("m-1", state=MessageState.QUEUED, capability="image.gen", remote="fed-b")
-    idx.insert("m-2", state=MessageState.QUEUED, capability="image.gen", remote="fed-b")
+    # seed the budget store with 2 credits (as a prior forward run left it
+    # — the local claim keeps the un-scoped legacy key: cluster "")
+    today = day_window_key(datetime.now(UTC))
+    idx.bump_fairuse_window("", "image.gen", today)
+    idx.bump_fairuse_window("", "image.gen", today)
     assert pol.daily_count == 2
 
     # a 3rd claim must be gated by the daily cap (no client.claim call)
@@ -400,17 +450,20 @@ def test_fairuse_index_backed_daily_cap_blocks(fake_client, fed_config, isolated
     assert d.tasks_forwarded == 0
 
 
-def test_fairuse_without_index_uses_file_counter(
+def test_fairuse_without_a_store_counts_in_process(
     fake_client, fed_config, isolated_fs, idx
 ):
-    """No index → the per-day file counter is the source (regression guard)."""
-    pol = FairUse("image.gen", max_parallel=50, max_daily=2, state_dir=isolated_fs)
+    """No store → the in-process window counters are the source
+    (unit-scope budgets only; never a JSON file)."""
+    pol = FairUse("image.gen", max_parallel=50, max_daily=2)
     assert pol.daily_count == 0
     pol.claim()
     pol.claim()
     assert pol.daily_count == 2
     # 3rd is gated
     assert pol.claim() is False
+    # the counters table stays untouched (no file, no store rows)
+    assert idx.fairuse_rows("", "image.gen") == []
 
 
 # --------------------------------------------------------------------- #
@@ -515,14 +568,17 @@ def test_transport_exhausted_retries_mirrors_failed_in_index(tmp_path, idx):
 def test_listener_inserts_and_marks_processed_on_inbox_post(tmp_path, idx):
     config = NodeConfig(
         node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://b", token="fed_t_secret")],
+        recipients=[
+            Recipient(
+                id="fed-b", routes=("http~https://b",), http_token="tok-b"
+            )
+        ],
+        listener_token="fed_t_secret",
+        # F8: index-wiring tests run the plaintext legacy mode on purpose.
+        allow_plaintext_legacy=True,
     )
     inbox = tmp_path / "inbox"
     app = create_listener_app(config, inbox_dir=inbox, index=idx)
-    client = httpx.Client(
-        base_url="http://test", transport=httpx.MockTransport(lambda r: httpx.Response(404))
-    )
-    # use the FastAPI TestClient instead
     from fastapi.testclient import TestClient
     tc = TestClient(app)
     mid = "m-listen-1"
@@ -531,25 +587,31 @@ def test_listener_inserts_and_marks_processed_on_inbox_post(tmp_path, idx):
         "capability": "image.gen", "remote_task_id": "st-x", "payload": {"a": 1},
     }
     resp = tc.post(
-        "/fed/v1/inbox", json=body, headers={"Authorization": "Bearer fed_t_secret"}
+        "/fed/v1/inbox", json=body, headers={"Authorization": "Bearer tok-b"}
     )
     assert resp.status_code == 202
     row = idx.get(mid)
     assert row is not None
     assert row["state"] == "ACKED"
-    assert row["remote"] == "fed-a"
+    # F3: the ``remote`` slot is the SENDER (the peer the token attributed),
+    # not ``config.node_name`` as before.
+    assert row["remote"] == "fed-b"
     assert row["capability"] == "image.gen"
     assert row["remote_task_id"] == "st-x"
     assert row["processed"] is True
     assert row["size"] is not None and row["size"] > 0
-    _ = client  # silence
 
 
 def test_listener_without_index_still_works(tmp_path):
     """No index → listener behaves as before (regression guard)."""
     config = NodeConfig(
         node_name="fed-a",
-        peers=[Peer(id="fed-b", endpoint="https://b", token="fed_t_secret")],
+        recipients=[
+            Recipient(id="fed-b", age_recipient="", routes=("http~https://b",))
+        ],
+        listener_token="fed_t_secret",
+        # F8: plaintext legacy mode is the point of this regression guard.
+        allow_plaintext_legacy=True,
     )
     inbox = tmp_path / "inbox"
     app = create_listener_app(config, inbox_dir=inbox)
@@ -574,21 +636,22 @@ def test_e2e_forward_then_ack_archives_index_row(
     """Full forward → sync (fake transport that just reports sent) → the
     index row stays tracked; no archive sweep happens until terminal state."""
     transport = FakeTransport()
+    register(isolated_fs, "http")
     d = make_daemon(
         fake_client, fed_config, isolated_fs, idx,
-        transport_factory=lambda peer: transport,
+        transport_factory=lambda manifest: transport,
     )
     fake_client._claims = [
         {"stage_id": "st-1", "task_id": "tk-1", "capability": "image.gen", "payload": {}}
     ]
     d._claim_and_forward("image.gen")
-    outbox = isolated_fs / "federation" / "fed-b" / "outbox"
+    outbox = isolated_fs / "federation" / "outbox" / "http"
     files = list(outbox.rglob("*.json"))
     assert len(files) == 1
     mid = json.loads(files[0].read_text())["message_id"]
     assert idx.get_state(mid) == "QUEUED"
 
-    d._sync_one_peer(fed_config.peers[0])
+    d._sync_one_transport(_http_manifest(d))
     # fake transport reports "sent" → index advanced to SENT
     assert idx.get_state(mid) == "SENT"
 
@@ -622,6 +685,7 @@ def test_status_file_no_index_block_when_not_wired(
     status = json.loads((isolated_fs / "federation_status.json").read_text())
     assert "index" not in status
 
+
 def test_reply_resolves_task_from_index_after_restart(
     fake_client, fed_config, isolated_fs, idx
 ):
@@ -631,20 +695,21 @@ def test_reply_resolves_task_from_index_after_restart(
     recorded in the index, then the in-memory map is cleared (simulating a
     restart) — the reply must still resolve to its task.
     """
+    register(isolated_fs, "http")
     d = make_daemon(fake_client, fed_config, isolated_fs, idx)
-    peer = fed_config.peers[0]
-    d._write_forward_file(peer, {
+    recipient = d.fed_config.recipients[0]
+    d._write_forward_file(recipient, "http~https://fed-b:8791", {
         "stage_id": "stage_01",
         "task_id": "task_42",
         "capability": "image.gen",
-        "payload": {"remote": peer.id},
+        "payload": {"remote": "fed-b"},
     })
 
     # Simulate a restart: the in-memory map is empty, the index survives.
     d._forwarded_stages.clear()
     assert d._forwarded_stages == {}
 
-    # Build the reply envelope and drop it into the inbox.
+    # Build the reply envelope and drop it into the transport inbox.
     reply = {
         "message_id": "msg_reply",
         "type": "result",
@@ -653,9 +718,7 @@ def test_reply_resolves_task_from_index_after_restart(
         "remote_task_id": "stage_01",
         "payload": {"answer": "ok"},
     }
-    inbox = isolated_fs / "federation" / peer.id / "inbox"
-    inbox.mkdir(parents=True, exist_ok=True)
-    (inbox / "msg_reply.json").write_text(json.dumps(reply))
+    f = _write_inbox("http", isolated_fs, reply)
 
-    action = d._process_inbox_file(peer, inbox / "msg_reply.json")
+    action = d._process_inbox_file("fed-b", f)
     assert action == "completed"
