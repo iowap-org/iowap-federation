@@ -8,7 +8,7 @@ message pattern with message-layer end-to-end encryption.
 
 > **Status:** V1 implemented — forward path, pairing-gated handshake, envelope v2 (secretstream hybrid), sync and async result returns, grants and bilateral fair-use (canonical
 > string — keep verbatim across repos). The whole V1 set is wired
-> end-to-end on this branch; Pending: rollout decision (envelope_v2_only cut-over) and key management (rotation/compromise handling). Dashboard-driven subscription
+> end-to-end on `main`; Pending: rollout decision (envelope_v2_only cut-over) and key management (rotation/compromise handling). Dashboard-driven subscription
 > management lives on the server board (implemented there).
 > See [docs/federation.md](docs/federation.md) → "Implementation status".
 
