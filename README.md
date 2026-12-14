@@ -40,17 +40,29 @@ ordinary tasks into the remote relay. Results come back the same way — a
   size limit (`max_task_bytes`); messages are addressed as
   `<transport>~<recipient>` (e.g. `imsg~ronny.pietschke@icloud.com`).
 - **Swappable transport** — HTTP (V1), E-Mail, P2P via factory
-- **E2EE on the message layer** — `crypto_box` (X25519 + XSalsa20-Poly1305),
-  with replay cache, size guards, and ACK-based lifecycle. Enforced when peer
-  keys are configured; a listener without crypto config still accepts
-  plaintext envelopes — status see [docs/federation.md](docs/federation.md)
+- **E2EE v2 on the message layer** — PyNaCl secretstream hybrid (T-111,
+  per DEC 2026-12-12): every envelope is sealed at the Outbox write point
+  (the file on disk is sealed BEFORE the transport touches it); per-message
+  ephemeral keys → `crypto_box_beforenm` stream key, 64-KiB
+  `crypto_secretstream` frames with the clear meta as AD + `TAG_FINAL`
+  truncation detection, Ed25519-detached signature over the meta. The
+  per-message ephemeral seal + secretstream frame is **not a ratchet** — the
+  PFS limit: a static-key compromise still opens previously recorded traffic,
+  which is what the pending key-rotation items (S1/S2) cover (R3-8).
+  Legacy v1 envelopes (`crypto_box`, static keys) are dual-read with a
+  warning until `federation.envelope_v2_only`. The plaintext fallback is
+  **closed** on listeners with a seal handle configured (only the handshake
+  hello rides plaintext, W2/F8); `http://` routes are denied without
+  explicit opt-in (B2).
 - **At-least-once delivery** — idempotent processing (dedupe on `message_id`),
   exponential backoff with full jitter
 - **Fair use + grants** — a credit budget per (cluster, capability, window)
   in `state.db` (`max_parallel` / `max_daily` / `max_rate_per_min`, T-121);
   grants ride as fields of the capability description (`target_cluster` +
   the limit axes, T-116/T-120), enforced on BOTH fed nodes — over the
-  minute rate the demand queues with a Frist, the daily budget rejects
+  minute rate the demand queues with a Frist, the daily budget rejects;
+  relay-confirmed (`fed_limits`) grants beat node.yaml (B4) and
+  `max_parallel` is enforced inbound with an in-flight reservation (B2)
 - **SQLite metadata index** — `state.db` + hash-partitioned payload files
 - **One hop** — the node forwards directly to the target, no chain
 
@@ -105,8 +117,8 @@ federation/
 ├── transport.py          # Transport protocol + create_transport() factory (T-094)
 ├── transports/http_transport.py  # HTTP backend (T-095)
 ├── listener.py           # FastAPI P2P listener: /fed/v1/{inbox,discover,ack,results} (T-095)
-├── envelope.py           # plaintext envelope ⇄ sealed ciphertext envelope (T-101)
-├── crypto.py             # Crypto (crypto_box wrapper), SizeGuard, fingerprints (T-101)
+├── envelope.py           # v2 seal ⇄ plaintext meta: Outbox-seal, secretstream frames (T-111)
+├── crypto.py             # PyNaCl secretstream hybrid + fingerprints + size guards (T-101/T-111)
 ├── lifecycle.py          # MessageState machine, ReplayGuard, RetryPolicy (T-102)
 ├── ack.py                # SenderAck / ReceiverAck ledgers (T-102)
 ├── index.py              # MetadataIndex (state.db) + archive/prune (T-103)
@@ -126,11 +138,25 @@ The node is transport-agnostic — it only reads/writes JSON files in
 
 The full design document lives in **[docs/federation.md](docs/federation.md)**.
 
+## Security posture
+
+Three external review rounds are fully addressed on `main` — each wave as TDD
+commits with a gate verdict bound to the reviewed head:
+
+| Round | Scope | Findings | Gate |
+|-------|-------|----------|------|
+| Issue #4 | F1–F10 hardening (traversal, envelope freshness + durable replay guard, peer binding, rotation grace, body cap + rollback, pairing sign gate, fail-closed crypto, relocation of receiver handles/http-opt-in/dedup, plaintext warning, constant-time tokens) | 10 (3 high) | Gate 3: PASS |
+| Issue #5 | Copilot round 2 — A1–A5 (routed pulls, index schema gate, sender_fp wiring, shared-drain v2, plaintext-gate-by-config), B1–B5 (expose∩grant admission, max_parallel reservation, policy rebuild, relay-confirmed grants, queue sweep), C1 (+fix: self-resolution), D1–D3 (catalog attribution, atomic replay guard, 0600 files), E1 (offset traversal — O(n) unseal), E2 (receiver-handle recheck) | 21 | Gate 4: PASS (12/12) |
+| Issue #6 | Copilot round 3 — R3-1…R3-8 (attached-only identity binding, shed-marker sparing, real-write-only result returns, PFS-limit wording) | 7 remaining + docs claim | Gate 5: PASS (8/8) |
+
+Pending (owner decision, not code): `envelope_v2_only` cut-over and key
+rotation/compromise handling (S1/S2).
+
 ## Status
 
 | Phase | Scope | Tasks | Status |
 |-------|-------|-------|--------|
-| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-252 | 🚧 in progress — forward path, E2EE envelope v2 (T-111: PyNaCl secretstream hybrid, sealed at the Outbox write point, dual-read of legacy v1, plaintext fallback closed), sync return, durable correlation, recipient address model, pairing handshake (T-113), capability exchange (T-114: encrypted interval heartbeat on the fed channel, deduped), namespacing + schema-hash pinning (T-117), grants + bilateral fair-use (T-116/T-119/T-120/T-121: budget in state.db per (cluster, capability, window), transport-change-proof, queue with Frist on drift), async return leg (T-249: results as their own message, orphan results persisted in state.db, `GET /fed/v1/results/{id}` real), tail-heartbeat mirror fields (T-251: `fed_external[]` remote-catalog mirror replace-mode + the T-243 `fed_limits`/`fed_target_cluster` declaration and the response echo applied to the enforcement with T-120 drift detection), handshake sign keys (T-252: the hello carries `sign_public_key`/`sign_fingerprint`, both keys pinned fingerprint-checked, pinned sign key beats the config — a v2-only mesh ascends from the handshake without a manual key copy) done |
+| 22 | Federation V1 (HTTP, pairwise) | T-094–T-105 (core + sync return done); roadmap rows T-108–T-121, T-245–T-252 | **implemented — wired end-to-end on `main`** (forward path, E2EE envelope v2: PyNaCl secretstream hybrid, sealed at the Outbox write point, legacy v1 dual-read, plaintext fallback closed; sync return, durable correlation, recipient address model, pairing handshake T-113, capability exchange T-114, namespacing + schema-hash pinning T-117, grants + bilateral fair-use T-116/T-119/T-120/T-121, async return leg T-249, tail-heartbeat mirror fields T-251, handshake sign keys T-252; security rounds issues #4/#5/#6 all addressed, Gates 3/4/5 PASS). Pending: `envelope_v2_only` cut-over + key rotation (S1/S2) — owner decision |
 | 23 | P2P discovery | T-106 | later |
 | 24 | Channel model / gateway | T-107 | later |
 
