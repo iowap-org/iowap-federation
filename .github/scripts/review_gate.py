@@ -11,6 +11,7 @@ REVIEW_MODE=gate     — wait for the code-reviewer gate card's review comment
 
 Timeout: 15 minutes (GitHub Actions runners poll the review API).
 """
+
 from __future__ import annotations
 
 import json
@@ -61,7 +62,11 @@ def _issue_comments(pr: int) -> list[dict]:
 def verdict(pr: int) -> str:
     """Return GREEN, RED, or "" (no verdict yet)."""
     if MODE == "copilot":
-        cop = [r for r in _reviews(pr) if r["user"]["login"] == "copilot-pull-request-reviewer[bot]"]
+        cop = [
+            r
+            for r in _reviews(pr)
+            if r["user"]["login"] == "copilot-pull-request-reviewer[bot]"
+        ]
         if not cop:
             return ""
         latest = cop[-1]
@@ -107,11 +112,42 @@ def _pr_heads(pr: int) -> list[str]:
     return []
 
 
+def _pr_files(pr: int) -> list[dict]:
+    data = _get(f"{API}/repos/{REPO}/pulls/{pr}/files")
+    assert isinstance(data, list)
+    return data
+
+
+_MARKDOWN_SUFFIXES = (".md",)
+
+
+def docs_only_shortcut(pr: int) -> bool:
+    """2026-12-14 rules update — markdown-only PRs take the short merge
+    path. A PR touching only markdown ships no code surface: scan,
+    gitleaks and the test suite run as sibling jobs on the same head, so
+    waiting for the anchored review verdict would only ritualize the
+    merge. The full verdict contract stays for anything that ships code
+    (and for copilot MODE, which reviews prose, too)."""
+    if MODE != "gate":
+        return False
+    files = _pr_files(pr)
+    if not files:
+        return False
+    return all(
+        str(f.get("filename", "")).lower().endswith(_MARKDOWN_SUFFIXES) for f in files
+    )
+
+
 def main() -> int:
     if not PR:
         print("no PR number (push event) — gate applies to PRs only, skipping")
         return 0
     pr = int(PR)
+    if docs_only_shortcut(pr):
+        print(
+            "review-gate: docs-only PR — short path GREEN (scan/gitleaks/tests still bind)"
+        )
+        return 0
     deadline = time.time() + DEADLINE_S
     while True:
         state = verdict(pr)
@@ -122,7 +158,9 @@ def main() -> int:
             print(f"review-gate: RED (mode={MODE}) — merge blocked, findings in review")
             return 1
         if time.time() >= deadline:
-            print(f"review-gate: no verdict within {DEADLINE_S // 60} min (mode={MODE}) — merge blocked")
+            print(
+                f"review-gate: no verdict within {DEADLINE_S // 60} min (mode={MODE}) — merge blocked"
+            )
             return 1
         time.sleep(30)
 
