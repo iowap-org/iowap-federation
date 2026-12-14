@@ -46,7 +46,7 @@ client = RelayClient(meta: dict, cfg: dict)
 ## nodes.common.node_daemon (reference pattern)
 
 The SSE-driven daemon pattern shows the thread structure that the federation
-daemon should mirror (T-096). Key points:
+daemon mirrors. Key points:
 
 - **Thread 1 — Heartbeat:** `while not stop: client.maybe_refresh_token(); caps = load_active_profile(); with lock: inflight=dict(self._in_flight); hb = client.heartbeat(caps, inflight); sleep(interval + client._current_backoff())`
 - **Claim/Execute/Complete:** `stage = client.claim(cap); ... context = {...RELAY_* envs...}; result = run_handler(handler, stage, context=ctx, timeout=...); client.complete(task_id, stage_id, result)`.
